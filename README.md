@@ -57,3 +57,10 @@ The application requests administrator privileges. Each operation requires confi
 This maintenance update includes a ConPTY input-pipe lifetime correction for SFC, a revised resize layout, and defensive checks when repositioning optional child controls. The `wWinMain` definition uses the Windows SDK wide-character parameter type and SAL annotations.
 
 The source package has not been compiled or runtime-tested in a Windows/MSVC environment as part of this update. Rebuild it in Visual Studio 2026 and test the UI, DISM/SFC operations, stop/close behavior, logging, and error paths before relying on it. Do not treat this development build as verified or production-ready.
+
+## Source code and downloads
+
+Anyone can build the application from the publicly available source code.
+However, binaries built by third parties are not official releases and are not verified or digitally signed by the project maintainer.
+The complete source code is available in this repository. Select **Code → Download ZIP** to download the source package.
+No official executable release is currently available.
