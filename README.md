@@ -2,6 +2,8 @@
 
 A native C / Win32 desktop utility for running selected Windows DISM and System File Checker operations from a graphical interface.
 
+![Windows System Repair Manager](images/WindowsSystemRepairManager.png)
+
 **Version:** 1.0.6  
 **Platform:** Windows 10 / Windows 11 (x64)
 
