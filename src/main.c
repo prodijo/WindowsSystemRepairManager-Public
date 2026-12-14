@@ -1,4 +1,4 @@
-﻿#ifndef _WIN32_WINNT
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <windows.h>
@@ -180,6 +180,31 @@ static void ProcessCommandOutput(const wchar_t* text, size_t count,
             line[(*lineLength)++] = ch;
         }
     }
+}
+
+/* Force a complete repaint after scrolling the native EDIT log controls.
+   This avoids stale text fragments on some Windows/DPI/display combinations. */
+static LRESULT CALLBACK LogEditSubclassProc(HWND hwnd, UINT message,
+    WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData)
+{
+    (void)refData; /* Required by the subclass callback signature. */
+    LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+
+    switch (message) {
+    case WM_VSCROLL:
+    case WM_HSCROLL:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+    case WM_KEYUP:
+        RedrawWindow(hwnd, NULL, NULL,
+            RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, LogEditSubclassProc, subclassId);
+        break;
+    }
+
+    return result;
 }
 
 static void AppendLogOnUiThread(const wchar_t* text)
@@ -652,22 +677,6 @@ static void SaveLog(void)
     HeapFree(GetProcessHeap(), 0, buffer);
 }
 
-/*
- * Move a child control only when its HWND is valid.
- * Keeping the NULL and IsWindow checks in a normal function also makes
- * the precondition explicit to MSVC code analysis.
- */
-static void MoveControlIfValid(HWND control, int x, int y, int width, int height)
-{
-    if (control == NULL)
-        return;
-
-    if (!IsWindow(control))
-        return;
-
-    (void)MoveWindow(control, x, y, width, height, FALSE);
-}
-
 static void LayoutControls(HWND hwnd)
 {
     RECT rc;
@@ -734,24 +743,28 @@ static void LayoutControls(HWND hwnd)
         }
     }
     if (!defer) {
-        MoveControlIfValid(g_title, margin, 24, width - margin * 2, 38);
-        MoveControlIfValid(g_subtitle, margin + 1, 67, width - margin * 2, 25);
-        MoveControlIfValid(g_leftHeading, margin, bodyY, leftW, 28);
-        MoveControlIfValid(g_rightHeading, rightX, bodyY, rightW, 28);
+#define MOVE_IF_VALID(control, x, y, w, hgt) do { \
+            HWND moveHwnd = (control); \
+            if (moveHwnd && IsWindow(moveHwnd)) \
+                MoveWindow(moveHwnd, (x), (y), (w), (hgt), FALSE); \
+        } while (0)
+        MOVE_IF_VALID(g_title, margin, 24, width - margin * 2, 38);
+        MOVE_IF_VALID(g_subtitle, margin + 1, 67, width - margin * 2, 25);
+        MOVE_IF_VALID(g_leftHeading, margin, bodyY, leftW, 28);
+        MOVE_IF_VALID(g_rightHeading, rightX, bodyY, rightW, 28);
         for (i = 0; i < 5; ++i)
-            MoveControlIfValid(g_buttons[i], margin,
-                buttonY + i * (buttonH + buttonGap), leftW, buttonH);
-        MoveControlIfValid(g_hint, margin, hintY, leftW, 62);
-        MoveControlIfValid(g_log, rightX, logTop, rightW, logBottom - logTop);
-        MoveControlIfValid(g_progress, rightX, logBottom + 10, rightW, 8);
-        MoveControlIfValid(g_statusDot, rightX, logBottom + 31, 12, 12);
-        MoveControlIfValid(g_status, rightX + 22, logBottom + 25, rightW - 22, 28);
-        MoveControlIfValid(g_clearButton, rightX, actionY, clearW, 34);
-        MoveControlIfValid(g_viewButton, rightX + clearW + rowGap, actionY, viewW, 34);
-        MoveControlIfValid(g_saveButton,
-            rightX + clearW + viewW + rowGap * 2, actionY, saveW, 34);
-        MoveControlIfValid(g_cancelButton, rightX + rightW - cancelW, actionY, cancelW, 34);
-        MoveControlIfValid(g_footer, margin, footerY, width - margin * 2, 20);
+            MOVE_IF_VALID(g_buttons[i], margin, buttonY + i * (buttonH + buttonGap), leftW, buttonH);
+        MOVE_IF_VALID(g_hint, margin, hintY, leftW, 62);
+        MOVE_IF_VALID(g_log, rightX, logTop, rightW, logBottom - logTop);
+        MOVE_IF_VALID(g_progress, rightX, logBottom + 10, rightW, 8);
+        MOVE_IF_VALID(g_statusDot, rightX, logBottom + 31, 12, 12);
+        MOVE_IF_VALID(g_status, rightX + 22, logBottom + 25, rightW - 22, 28);
+        MOVE_IF_VALID(g_clearButton, rightX, actionY, clearW, 34);
+        MOVE_IF_VALID(g_viewButton, rightX + clearW + rowGap, actionY, viewW, 34);
+        MOVE_IF_VALID(g_saveButton, rightX + clearW + viewW + rowGap * 2, actionY, saveW, 34);
+        MOVE_IF_VALID(g_cancelButton, rightX + rightW - cancelW, actionY, cancelW, 34);
+        MOVE_IF_VALID(g_footer, margin, footerY, width - margin * 2, 20);
+#undef MOVE_IF_VALID
     }
 
     /* Redraw once after all child controls have their final rectangles. */
@@ -767,6 +780,7 @@ static LRESULT CALLBACK LogViewProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
             12, 12, 700, 460, hwnd, (HMENU)(INT_PTR)1, GetModuleHandleW(NULL), NULL);
         if (g_logViewEdit) {
+            SetWindowSubclass(g_logViewEdit, LogEditSubclassProc, 2, 0);
             SendMessageW(g_logViewEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
             SendMessageW(g_logViewEdit, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);
             if (g_log) {
@@ -1066,6 +1080,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY |
             WS_VSCROLL | WS_HSCROLL | ES_NOHIDESEL,
             0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_LOG, GetModuleHandleW(NULL), NULL);
+        if (g_log)
+            SetWindowSubclass(g_log, LogEditSubclassProc, 1, 0);
         g_progress = CreateControl(hwnd, PROGRESS_CLASSW, L"", PBS_SMOOTH, ID_PROGRESS);
         g_statusDot = CreateControl(hwnd, L"STATIC", L"", SS_OWNERDRAW, 0);
         g_status = CreateControl(hwnd, L"STATIC", L"Ready - select an operation", SS_LEFT, ID_STATUS);
@@ -1082,8 +1098,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         SendMessageW(g_leftHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_rightHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_hint, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
-        SendMessageW(g_log, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
-        SendMessageW(g_log, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);
+        if (g_log) {
+            SendMessageW(g_log, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
+            SendMessageW(g_log, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);
+        }
         SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_clearButton, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_viewButton, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -1284,7 +1302,7 @@ static BOOL IsAdmin(void)
 int WINAPI wWinMain(
     _In_ HINSTANCE instance,
     _In_opt_ HINSTANCE previous,
-    _In_ LPWSTR commandLine,
+    _In_ PWSTR commandLine,
     _In_ int showCommand)
 {
     WNDCLASSEXW wc;
