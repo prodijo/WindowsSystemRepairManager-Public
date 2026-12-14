@@ -3,8 +3,8 @@
 IDI_APP ICON "resources\\app.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,6,0
- PRODUCTVERSION 1,0,6,0
+ FILEVERSION 1,0,8,0
+ PRODUCTVERSION 1,0,8,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Jorma Rodionoff\0"
             VALUE "FileDescription", "Windows System Repair Manager\0"
-            VALUE "FileVersion", "1.0.6.0\0"
+            VALUE "FileVersion", "1.0.8.0\0"
             VALUE "InternalName", "WindowsSystemRepairManager\0"
             VALUE "OriginalFilename", "WindowsSystemRepairManager.exe\0"
             VALUE "ProductName", "Windows System Repair Manager\0"
-            VALUE "ProductVersion", "1.0.6.0\0"
+            VALUE "ProductVersion", "1.0.8.0\0"
         END
     END
     BLOCK "VarFileInfo"
