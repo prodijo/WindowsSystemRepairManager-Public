@@ -15,7 +15,26 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 - SFC `/scannow`
 - Full sequence: CheckHealth, ScanHealth, RestoreHealth, then SFC
 
-The application requests administrator privileges. Each operation requires confirmation. Output is displayed in the application log. **View log** opens a separate, resizable log window; **Save log** exports the log as a UTF-16 text file. The interface uses a responsive layout, a minimum window size, and the included multi-resolution application icon.
+The application requests administrator privileges. Each operation requires confirmation. Output is displayed in the application log.
+
+**View log** opens a separate, resizable log window. **Save log** exports the log as a UTF-16 text file. The interface uses a responsive layout, a minimum window size, and the included multi-resolution application icon.
+
+## Diagnostics and error reporting
+
+Version 1.0.7 includes improvements to diagnostic information and error reporting:
+
+- DISM output is requested in English to make error detection more consistent.
+- DISM error reporting extracts HRESULT error codes from the operation output and log.
+- SFC diagnostics inspect relevant entries in `CBS.log`, including `[SR]` records.
+- Diagnostic results use conservative classification when the available log information is insufficient to identify a specific problem.
+
+These diagnostics are intended to provide more useful information when an operation fails. They do not replace the Windows servicing logs or guarantee that every error can be identified.
+
+## Memory and reliability improvements
+
+- Large temporary buffers used when reading SFC and DISM log files are allocated dynamically from the process heap.
+- Allocated memory is released through cleanup paths.
+- These changes reduce stack usage in the diagnostic functions and improve memory management.
 
 ## Stop and close behavior
 
@@ -54,14 +73,18 @@ The application requests administrator privileges. Each operation requires confi
 
 **This is a development build, not a finished or release-ready application.** Version 1.0.7 is still under development. Features and behavior may change, and further code review, compilation, and runtime testing are required.
 
-This maintenance update includes a ConPTY input-pipe lifetime correction for SFC, a revised resize layout, and defensive checks when repositioning optional child controls. The `wWinMain` definition uses the Windows SDK wide-character parameter type and SAL annotations.
+This maintenance update includes:
 
-The source package has not been compiled or runtime-tested in a Windows/MSVC environment as part of this update. Rebuild it in Visual Studio 2026 and test the UI, DISM/SFC operations, stop/close behavior, logging, and error paths before relying on it. Do not treat this development build as verified or production-ready.
+- A ConPTY input-pipe lifetime correction for SFC.
+- A revised window resize layout.
+- Defensive checks when repositioning optional child controls.
+- A Windows SDK-compatible `wWinMain` definition using wide-character parameter types and SAL annotations.
+- Reduced stack usage in the SFC and DISM diagnostic functions through dynamic heap allocation.
+
+The source package has not been independently compiled or runtime-tested in a Windows/MSVC environment as part of this update. Rebuild it in Visual Studio 2026 and test the UI, DISM/SFC operations, stop/close behavior, logging, diagnostics, and error paths before relying on it. Do not treat this development build as verified or production-ready.
 
 ## Source code and downloads
 
-Anyone can build the application from the publicly available source code.
-However, binaries built by third parties are not official releases and are not verified or digitally signed by the project maintainer.
-The complete source code is available in this repository. Select **Code → Download ZIP** to download the source package.
-No official executable release is currently available.
+Anyone can build the application from the publicly available source code. However, binaries built by third parties are not official releases and are not verified or digitally signed by the project maintainer.
 
+The complete source code is available in this repository. Select **Code → Download ZIP** to download the source package. No official executable release is currently available.
