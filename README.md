@@ -2,9 +2,9 @@
 
 A native C / Win32 desktop utility for running selected Windows DISM and System File Checker operations from a graphical interface.
 
-![Windows System Repair Manager](images/windows-system-repair-manager.png)
+![Windows System Repair Manager](images/windows-system-repair-manager2.png)
 
-**Version:** 1.0.6  
+**Version:** 1.0.7  
 **Platform:** Windows 10 / Windows 11 (x64)
 
 ## Included operations
@@ -52,7 +52,7 @@ The application requests administrator privileges. Each operation requires confi
 
 ## Development status — not a finished release
 
-**This is a development build, not a finished or release-ready application.** Version 1.0.6 is still under development. Features and behavior may change, and further code review, compilation, and runtime testing are required.
+**This is a development build, not a finished or release-ready application.** Version 1.0.7 is still under development. Features and behavior may change, and further code review, compilation, and runtime testing are required.
 
 This maintenance update includes a ConPTY input-pipe lifetime correction for SFC, a revised resize layout, and defensive checks when repositioning optional child controls. The `wWinMain` definition uses the Windows SDK wide-character parameter type and SAL annotations.
 
