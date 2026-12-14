@@ -1,3 +1,49 @@
+# Development notes — version 1.0.8
+
+## Changes in version 1.0.8
+
+## Diagnostic reliability refinements (version remains 1.0.8)
+
+- SFC/CBS parsing now requires exactly one complete verify-and-repair transaction in the bytes appended during the current SFC run. Multiple transaction starts, missing transaction completion, or incomplete records are not accepted as authoritative CBS evidence.
+- At workflow start, the application checks for other common Windows servicing clients (TrustedInstaller, TiWorker, MoUsoCoreWorker and DismHost). If one is already running, shared CBS/DISM log evidence for that workflow is excluded from automatic attribution; direct command output and exit status remain available. This is a conservative process-level check, not proof that another servicing session is actively modifying files.
+- DISM log identity changes and truncation are detected. The application checks whether `dism.log.bak` matches the pre-command log file, records the rotation condition, and withholds HRESULT attribution when the log boundary can no longer be proven. It does not reuse historical error records.
+- No UI controls or version metadata were changed.
+
+
+- Improved SFC/CBS analysis: only CBS.log bytes appended after the current SFC run began are considered.
+- Removed the previous fallback that could inspect older CBS.log content after rotation or truncation.
+- Require an SFC verify/repair transaction marker and a completed verification phase before CBS evidence can classify the result.
+- Compare definitive SFC command output with current-run CBS evidence; conflicting results are classified as inconclusive rather than reported as healthy or repaired.
+- Treat a non-zero SFC exit code as a failed operation unless the result already identifies an unrepaired condition.
+- Replaced repeated per-command diagnostic paragraphs and the verbose final report with one concise diagnostic summary at the end of the log.
+- Kept the existing UI and controls unchanged.
+- Updated executable and README version metadata to 1.0.8.
+
+## Validation required on Windows
+
+- Rebuild All in Visual Studio x64 and inspect all compiler warnings and errors.
+- Run SFC with a clean result, a repairable result if a safe test environment is available, and a failure/incomplete scenario.
+- Confirm CBS.log rotation/truncation or unavailable CBS.log produces an inconclusive result rather than reusing old records.
+- Confirm conflicting SFC output and CBS evidence produce an inconclusive result.
+- Test DISM CheckHealth, ScanHealth, RestoreHealth and the full sequence.
+- Confirm the final diagnostic report appears once, at the end of the log, and Save Log includes it.
+- Confirm the existing UI, safe-stop behavior, View Log and header rendering remain unchanged.
+
+The authoring environment cannot execute MSVC or run Windows DISM/SFC. Runtime validation must be completed on the target Windows system before release.
+
+---
+
+# Development notes — version 1.0.7
+
+## Changes in version 1.0.7
+
+- Incremented the application version from 1.0.6 to 1.0.7.
+- Includes the current DISM diagnostic and SFC/CBS analysis work from the development package.
+- The application UI, diagnostic messages, and source comments remain in English.
+- Build and runtime behavior must be verified in Visual Studio on Windows before release.
+
+---
+
 # Development notes — version 1.0.6 (maintenance update)
 
 ## Changes retained in version 1.0.6
