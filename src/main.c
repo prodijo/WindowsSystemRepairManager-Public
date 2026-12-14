@@ -7,6 +7,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <tlhelp32.h>
 #include <strsafe.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,7 @@
 #define ID_SAVE        1007
 #define ID_CANCEL      1008
 #define ID_VIEW        1009
-#define APP_VERSION    L"1.0.7"
+#define APP_VERSION    L"1.0.8"
 #define ID_LOG         2001
 #define ID_STATUS      2002
 #define ID_PROGRESS    2003
@@ -178,15 +179,39 @@ static void SetProgressMarqueeMode(BOOL marquee)
 #define DIAG_SOURCE_MISSING 9
 #define DIAG_OTHER_ERROR 10
 #define DIAG_DISM_FAILED 11
+#define DIAG_INCONCLUSIVE 12
 static volatile LONG g_detectedDiagnostic = DIAG_NONE;
+#define MAX_OPERATION_DIAGNOSTICS 8
+typedef struct {
+    wchar_t label[128];
+    DWORD exitCode;
+    int diagnostic;
+} OPERATION_DIAGNOSTIC;
+static OPERATION_DIAGNOSTIC g_operationDiagnostics[MAX_OPERATION_DIAGNOSTICS];
+static int g_operationDiagnosticCount = 0;
 static LARGE_INTEGER g_dismLogStartOffset;
 static BOOL g_dismLogStartOffsetValid = FALSE;
+static BY_HANDLE_FILE_INFORMATION g_dismLogFileIdentity;
+static BOOL g_dismLogFileIdentityValid = FALSE;
+static BYTE g_dismLogBoundaryBytes[64];
+static DWORD g_dismLogBoundaryLength = 0;
 static DWORD g_dismLogErrorCode = 0;
 static LARGE_INTEGER g_sfcCbsStartOffset;
 static BOOL g_sfcCbsStartOffsetValid = FALSE;
+static BY_HANDLE_FILE_INFORMATION g_sfcCbsFileIdentity;
+static BOOL g_sfcCbsFileIdentityValid = FALSE;
+static BOOL g_concurrentServicingDetected = FALSE;
+static BOOL g_dismLogRotationDetected = FALSE;
+static BYTE g_sfcCbsBoundaryBytes[64];
+static DWORD g_sfcCbsBoundaryLength = 0;
 
 typedef struct {
     BOOL sawSrRecords;
+    BOOL sawTransactionStart;
+    BOOL sawTransactionEnd;
+    BOOL ambiguousTransactions;
+    BOOL inSfcTransaction;
+    DWORD transactionCount;
     BOOL sawVerifyComplete;
     BOOL sawCorruption;
     BOOL sawRepairAttempt;
@@ -195,19 +220,75 @@ typedef struct {
     DWORD srRecordCount;
 } SFC_CBS_RESULT;
 
+/* Detect other servicing clients before launching our own command. This is a
+   conservative signal: a running servicing process can make shared CBS/DISM
+   log attribution ambiguous, even when it is idle between servicing actions. */
+static BOOL IsOtherServicingClientRunning(void)
+{
+    HANDLE snapshot;
+    PROCESSENTRY32W entry;
+    BOOL found = FALSE;
+    DWORD currentPid = GetCurrentProcessId();
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return FALSE;
+    ZeroMemory(&entry, sizeof(entry));
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == currentPid) continue;
+            if (_wcsicmp(entry.szExeFile, L"TrustedInstaller.exe") == 0 ||
+                _wcsicmp(entry.szExeFile, L"TiWorker.exe") == 0 ||
+                _wcsicmp(entry.szExeFile, L"MoUsoCoreWorker.exe") == 0 ||
+                _wcsicmp(entry.szExeFile, L"DismHost.exe") == 0) {
+                found = TRUE;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return found;
+}
+
+static BOOL IsCapturedFileIdentity(HANDLE file, const BY_HANDLE_FILE_INFORMATION* captured)
+{
+    BY_HANDLE_FILE_INFORMATION current;
+    return captured && GetFileInformationByHandle(file, &current) &&
+        current.dwVolumeSerialNumber == captured->dwVolumeSerialNumber &&
+        current.nFileIndexHigh == captured->nFileIndexHigh &&
+        current.nFileIndexLow == captured->nFileIndexLow;
+}
+
 static void CaptureSfcCbsStartOffset(void)
 {
     HANDLE file;
     LARGE_INTEGER size;
     g_sfcCbsStartOffset.QuadPart = 0;
     g_sfcCbsStartOffsetValid = FALSE;
+    g_sfcCbsFileIdentityValid = FALSE;
+    g_sfcCbsBoundaryLength = 0;
+    ZeroMemory(&g_sfcCbsFileIdentity, sizeof(g_sfcCbsFileIdentity));
     file = CreateFileW(L"C:\\Windows\\Logs\\CBS\\CBS.log", GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return;
-    if (GetFileSizeEx(file, &size)) {
+    if (GetFileSizeEx(file, &size) && GetFileInformationByHandle(file, &g_sfcCbsFileIdentity)) {
         g_sfcCbsStartOffset = size;
         g_sfcCbsStartOffsetValid = TRUE;
+        g_sfcCbsFileIdentityValid = TRUE;
+        if (size.QuadPart > 0) {
+            DWORD wanted = size.QuadPart < (LONGLONG)sizeof(g_sfcCbsBoundaryBytes)
+                ? (DWORD)size.QuadPart : (DWORD)sizeof(g_sfcCbsBoundaryBytes);
+            LARGE_INTEGER boundary;
+            DWORD got = 0;
+            boundary.QuadPart = size.QuadPart - wanted;
+            if (SetFilePointerEx(file, boundary, NULL, FILE_BEGIN) &&
+                ReadFile(file, g_sfcCbsBoundaryBytes, wanted, &got, NULL) && got == wanted)
+                g_sfcCbsBoundaryLength = wanted;
+            else {
+                g_sfcCbsStartOffsetValid = FALSE;
+                g_sfcCbsFileIdentityValid = FALSE;
+            }
+        }
     }
     CloseHandle(file);
 }
@@ -224,9 +305,24 @@ static void AnalyzeCbsLine(char* line, SFC_CBS_RESULT* result)
     if (!strstr(lower, "[sr]")) return;
     result->sawSrRecords = TRUE;
     ++result->srRecordCount;
+
+    /* Require an SFC verify/repair transaction marker. Generic CBS servicing
+       records are not sufficient evidence for an SFC result. */
+    if (strstr(lower, "beginning verify and repair transaction")) {
+        ++result->transactionCount;
+        if (result->transactionCount > 1) result->ambiguousTransactions = TRUE;
+        result->sawTransactionStart = TRUE;
+        result->inSfcTransaction = TRUE;
+        result->sawVerifyComplete = FALSE;
+        result->sawCorruption = FALSE;
+        result->sawRepairAttempt = FALSE;
+        result->sawRepairComplete = FALSE;
+        result->sawUnrepairable = FALSE;
+    }
+    if (!result->inSfcTransaction) return;
     if (strstr(lower, "verify complete")) result->sawVerifyComplete = TRUE;
-    if ((strstr(lower, "corrupt") || strstr(lower, "corruption")) &&
-        !strstr(lower, "no corruption") && !strstr(lower, "no corrupt"))
+    if (strstr(lower, "repairing corrupted file") || strstr(lower, "corrupt file") ||
+        strstr(lower, "corruption detected") || strstr(lower, "found corrupt"))
         result->sawCorruption = TRUE;
     if (strstr(lower, "repairing corrupted file") || strstr(lower, "repairing corrupted"))
         result->sawRepairAttempt = TRUE;
@@ -234,22 +330,26 @@ static void AnalyzeCbsLine(char* line, SFC_CBS_RESULT* result)
         result->sawRepairComplete = TRUE;
     if (strstr(lower, "cannot repair") || strstr(lower, "could not repair") ||
         strstr(lower, "unable to repair")) result->sawUnrepairable = TRUE;
+    if (strstr(lower, "ending verify and repair transaction")) {
+        result->sawTransactionEnd = TRUE;
+        result->inSfcTransaction = FALSE;
+    }
 }
 
-/* Read only CBS records appended during this SFC run. The parser uses the
-   language-neutral [SR] servicing records and deliberately returns UNKNOWN
-   when the available records do not prove a complete result. */
+/* Only inspect bytes appended after this SFC run began. If CBS.log was
+   unavailable or rotated/truncated, do not fall back to older records. */
 static BOOL ReadSfcCbsResult(SFC_CBS_RESULT* result)
 {
     HANDLE file = INVALID_HANDLE_VALUE;
-    LARGE_INTEGER size, start;
+    LARGE_INTEGER size;
     char* chunk = NULL;
     char* line = NULL;
     DWORD got, lineLength = 0, i;
     ULONGLONG remaining;
-    BOOL success = FALSE;
+    BOOL success = FALSE, readComplete = TRUE;
     if (!result) return FALSE;
     ZeroMemory(result, sizeof(*result));
+    if (!g_sfcCbsStartOffsetValid) return FALSE;
     chunk = (char*)HeapAlloc(GetProcessHeap(), 0, 65536);
     line = (char*)HeapAlloc(GetProcessHeap(), 0, 8192);
     if (!chunk || !line) goto cleanup;
@@ -258,17 +358,38 @@ static BOOL ReadSfcCbsResult(SFC_CBS_RESULT* result)
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) goto cleanup;
     if (!GetFileSizeEx(file, &size)) goto cleanup;
-    start.QuadPart = 0;
-    if (g_sfcCbsStartOffsetValid && size.QuadPart >= g_sfcCbsStartOffset.QuadPart)
-        start = g_sfcCbsStartOffset;
-    /* If CBS.log rotated during the scan, inspect the current file from its start. */
-    if (size.QuadPart > 16LL * 1024LL * 1024LL && start.QuadPart == 0)
-        start.QuadPart = size.QuadPart - 16LL * 1024LL * 1024LL;
-    if (!SetFilePointerEx(file, start, NULL, FILE_BEGIN)) goto cleanup;
-    remaining = (ULONGLONG)(size.QuadPart - start.QuadPart);
+    /* Verify that CBS.log is still the same file and that the bytes immediately
+       before the captured boundary are unchanged. This rejects common rotation
+       and truncate/recreate cases instead of reading unrelated historical data. */
+    {
+        BY_HANDLE_FILE_INFORMATION currentIdentity;
+        if (!g_sfcCbsFileIdentityValid ||
+            !GetFileInformationByHandle(file, &currentIdentity) ||
+            currentIdentity.dwVolumeSerialNumber != g_sfcCbsFileIdentity.dwVolumeSerialNumber ||
+            currentIdentity.nFileIndexHigh != g_sfcCbsFileIdentity.nFileIndexHigh ||
+            currentIdentity.nFileIndexLow != g_sfcCbsFileIdentity.nFileIndexLow)
+            goto cleanup;
+    }
+    if (size.QuadPart < g_sfcCbsStartOffset.QuadPart) goto cleanup;
+    if (g_sfcCbsBoundaryLength > 0) {
+        BYTE boundaryBytes[64];
+        LARGE_INTEGER boundary;
+        DWORD boundaryGot = 0;
+        boundary.QuadPart = g_sfcCbsStartOffset.QuadPart - g_sfcCbsBoundaryLength;
+        if (!SetFilePointerEx(file, boundary, NULL, FILE_BEGIN) ||
+            !ReadFile(file, boundaryBytes, g_sfcCbsBoundaryLength, &boundaryGot, NULL) ||
+            boundaryGot != g_sfcCbsBoundaryLength ||
+            memcmp(boundaryBytes, g_sfcCbsBoundaryBytes, g_sfcCbsBoundaryLength) != 0)
+            goto cleanup;
+    }
+    if (!SetFilePointerEx(file, g_sfcCbsStartOffset, NULL, FILE_BEGIN)) goto cleanup;
+    remaining = (ULONGLONG)(size.QuadPart - g_sfcCbsStartOffset.QuadPart);
     while (remaining > 0) {
         DWORD request = remaining < 65536 ? (DWORD)remaining : 65536;
-        if (!ReadFile(file, chunk, request, &got, NULL) || got == 0) break;
+        if (!ReadFile(file, chunk, request, &got, NULL) || got == 0) {
+            readComplete = FALSE;
+            break;
+        }
         remaining -= got;
         for (i = 0; i < got; ++i) {
             char ch = chunk[i];
@@ -280,11 +401,12 @@ static BOOL ReadSfcCbsResult(SFC_CBS_RESULT* result)
                 }
             }
             else if (lineLength + 1 < 8192) line[lineLength++] = ch;
-            else lineLength = 0;
+            else { readComplete = FALSE; goto cleanup; }
         }
     }
-    if (lineLength) { line[lineLength] = '\0'; AnalyzeCbsLine(line, result); }
-    success = result->sawSrRecords;
+    /* A trailing partial record is not reliable evidence of a completed SFC event. */
+    if (lineLength != 0) readComplete = FALSE;
+    success = readComplete && remaining == 0 && result->sawSrRecords && result->sawTransactionStart;
 cleanup:
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     if (chunk) HeapFree(GetProcessHeap(), 0, chunk);
@@ -295,12 +417,18 @@ cleanup:
 static int ClassifySfcFromCbs(void)
 {
     SFC_CBS_RESULT result;
+    if (g_concurrentServicingDetected) return DIAG_NONE;
     if (!ReadSfcCbsResult(&result)) return DIAG_NONE;
+    /* Only one complete transaction can be safely attributed to this run.
+       Concurrent or repeated transactions make the shared log ambiguous. */
+    if (result.ambiguousTransactions || result.transactionCount != 1 ||
+        !result.sawTransactionEnd || !result.sawVerifyComplete) return DIAG_NONE;
     if (result.sawUnrepairable) return DIAG_SFC_PARTIAL;
-    if (result.sawCorruption && result.sawRepairComplete) return DIAG_SFC_REPAIRED;
-    if (result.sawCorruption || result.sawRepairAttempt) return DIAG_NONE;
-    if (result.sawVerifyComplete) return DIAG_SFC_CLEAN;
-    return DIAG_NONE;
+    if (result.sawCorruption || result.sawRepairAttempt) {
+        if (result.sawRepairComplete) return DIAG_SFC_REPAIRED;
+        return DIAG_NONE;
+    }
+    return DIAG_SFC_CLEAN;
 }
 
 /* Capture the DISM log boundary so diagnostics are limited to the current command. */
@@ -310,14 +438,32 @@ static void CaptureDismLogStartOffset(void)
     LARGE_INTEGER size;
     g_dismLogStartOffset.QuadPart = 0;
     g_dismLogStartOffsetValid = FALSE;
+    g_dismLogFileIdentityValid = FALSE;
+    g_dismLogBoundaryLength = 0;
     g_dismLogErrorCode = 0;
+    ZeroMemory(&g_dismLogFileIdentity, sizeof(g_dismLogFileIdentity));
     file = CreateFileW(L"C:\\Windows\\Logs\\DISM\\dism.log", GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return;
-    if (GetFileSizeEx(file, &size)) {
+    if (GetFileSizeEx(file, &size) && GetFileInformationByHandle(file, &g_dismLogFileIdentity)) {
         g_dismLogStartOffset = size;
         g_dismLogStartOffsetValid = TRUE;
+        g_dismLogFileIdentityValid = TRUE;
+        if (size.QuadPart > 0) {
+            DWORD wanted = size.QuadPart < (LONGLONG)sizeof(g_dismLogBoundaryBytes)
+                ? (DWORD)size.QuadPart : (DWORD)sizeof(g_dismLogBoundaryBytes);
+            LARGE_INTEGER boundary;
+            DWORD got = 0;
+            boundary.QuadPart = size.QuadPart - wanted;
+            if (SetFilePointerEx(file, boundary, NULL, FILE_BEGIN) &&
+                ReadFile(file, g_dismLogBoundaryBytes, wanted, &got, NULL) && got == wanted)
+                g_dismLogBoundaryLength = wanted;
+            else {
+                g_dismLogStartOffsetValid = FALSE;
+                g_dismLogFileIdentityValid = FALSE;
+            }
+        }
     }
     CloseHandle(file);
 }
@@ -377,15 +523,17 @@ static DWORD FindDismErrorCodeInLine(const BYTE* line, DWORD length)
     return 0;
 }
 
-static DWORD ReadDismLogErrorCode(void)
+static DWORD ReadDismLogErrorCode(BOOL* trustworthy)
 {
     HANDLE file = INVALID_HANDLE_VALUE;
-    LARGE_INTEGER size, start;
+    LARGE_INTEGER size;
     BYTE* chunk = NULL;
     BYTE* line = NULL;
     DWORD got, i, lineLength = 0;
     ULONGLONG remaining;
     DWORD found = 0;
+    BOOL complete = FALSE;
+    if (trustworthy) *trustworthy = FALSE;
     chunk = (BYTE*)HeapAlloc(GetProcessHeap(), 0, 32768);
     line = (BYTE*)HeapAlloc(GetProcessHeap(), 0, 8192);
     if (!chunk || !line) goto cleanup;
@@ -394,15 +542,43 @@ static DWORD ReadDismLogErrorCode(void)
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) goto cleanup;
     if (!GetFileSizeEx(file, &size)) goto cleanup;
-    start.QuadPart = 0;
-    if (g_dismLogStartOffsetValid && size.QuadPart >= g_dismLogStartOffset.QuadPart)
-        start = g_dismLogStartOffset;
-    else goto cleanup; /* Do not risk classifying an old error from an unrelated DISM run. */
-    if (!SetFilePointerEx(file, start, NULL, FILE_BEGIN)) goto cleanup;
-    remaining = (ULONGLONG)(size.QuadPart - start.QuadPart);
+    if (!g_dismLogStartOffsetValid || !g_dismLogFileIdentityValid) goto cleanup;
+    if (!IsCapturedFileIdentity(file, &g_dismLogFileIdentity) ||
+        size.QuadPart < g_dismLogStartOffset.QuadPart) {
+        /* DISM may rotate dism.log to dism.log.bak. Verify whether the backup
+           is the exact file captured before this command. We deliberately do
+           not mine it blindly: if rotation occurred, the active log boundary
+           is no longer sufficient to prove which records belong to this run. */
+        HANDLE backup = CreateFileW(L"C:\\Windows\\Logs\\DISM\\dism.log.bak", GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, NULL);
+        g_dismLogRotationDetected = TRUE;
+        if (backup != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER backupSize;
+            if (GetFileSizeEx(backup, &backupSize) &&
+                IsCapturedFileIdentity(backup, &g_dismLogFileIdentity) &&
+                backupSize.QuadPart >= g_dismLogStartOffset.QuadPart)
+                LogText(L"DISM log archive matches the file captured before this command.");
+            CloseHandle(backup);
+        }
+        goto cleanup;
+    }
+    if (g_dismLogBoundaryLength > 0) {
+        BYTE boundaryBytes[64];
+        LARGE_INTEGER boundary;
+        DWORD boundaryGot = 0;
+        boundary.QuadPart = g_dismLogStartOffset.QuadPart - g_dismLogBoundaryLength;
+        if (!SetFilePointerEx(file, boundary, NULL, FILE_BEGIN) ||
+            !ReadFile(file, boundaryBytes, g_dismLogBoundaryLength, &boundaryGot, NULL) ||
+            boundaryGot != g_dismLogBoundaryLength ||
+            memcmp(boundaryBytes, g_dismLogBoundaryBytes, g_dismLogBoundaryLength) != 0)
+            goto cleanup;
+    }
+    if (!SetFilePointerEx(file, g_dismLogStartOffset, NULL, FILE_BEGIN)) goto cleanup;
+    remaining = (ULONGLONG)(size.QuadPart - g_dismLogStartOffset.QuadPart);
     while (remaining > 0) {
         DWORD request = remaining < 32768 ? (DWORD)remaining : 32768;
-        if (!ReadFile(file, chunk, request, &got, NULL) || got == 0) break;
+        if (!ReadFile(file, chunk, request, &got, NULL) || got == 0) goto cleanup;
         remaining -= got;
         for (i = 0; i < got; ++i) {
             BYTE ch = chunk[i];
@@ -414,14 +590,14 @@ static DWORD ReadDismLogErrorCode(void)
                 }
             }
             else if (lineLength < 8192) line[lineLength++] = ch;
-            else lineLength = 0;
+            else goto cleanup;
         }
     }
-    if (lineLength) {
-        DWORD code = FindDismErrorCodeInLine(line, lineLength);
-        if (code) found = code;
-    }
+    /* Do not classify a trailing partial log line; it may still be written. */
+    if (lineLength != 0) goto cleanup;
+    complete = (remaining == 0);
 cleanup:
+    if (trustworthy) *trustworthy = complete;
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     if (chunk) HeapFree(GetProcessHeap(), 0, chunk);
     if (line) HeapFree(GetProcessHeap(), 0, line);
@@ -464,70 +640,150 @@ static void AnalyzeDiagnosticLine(const wchar_t* line)
     if (detected != DIAG_NONE) InterlockedExchange(&g_detectedDiagnostic, detected);
 }
 
+static void RecordOperationDiagnostic(const wchar_t* label, DWORD exitCode, int diagnostic);
+
 static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
 {
     int d = (int)InterlockedCompareExchange(&g_detectedDiagnostic, DIAG_NONE, DIAG_NONE);
     BOOL isSfc = label && wcsstr(label, L"SFC") != NULL;
     BOOL isDism = label && wcsstr(label, L"DISM") != NULL;
-    if (isDism && (exitCode != 0 || d == DIAG_NONE || d == DIAG_OTHER_ERROR)) {
-        g_dismLogErrorCode = ReadDismLogErrorCode();
-        if (g_dismLogErrorCode) d = DIAG_DISM_FAILED;
-        else if (exitCode != 0 && d != DIAG_SOURCE_MISSING) d = DIAG_OTHER_ERROR;
+
+    if (isDism) {
+        BOOL dismLogTrustworthy = FALSE;
+        g_dismLogErrorCode = g_concurrentServicingDetected ? 0 : ReadDismLogErrorCode(&dismLogTrustworthy);
+        if (g_concurrentServicingDetected)
+            LogText(L"NOTE: Another Windows servicing client was detected. Shared DISM/CBS log evidence was not used for automatic attribution.");
+        if (g_dismLogRotationDetected)
+            LogText(L"NOTE: DISM log rotation was detected. The archived log was verified, but log-based error attribution was withheld to avoid using ambiguous records.");
+        if (g_dismLogErrorCode && dismLogTrustworthy) {
+            wchar_t diagnosticLine[128];
+            StringCchPrintfW(diagnosticLine, _countof(diagnosticLine),
+                L"DISM log HRESULT: 0x%08lX", g_dismLogErrorCode);
+            LogText(diagnosticLine);
+            LogText(DescribeDismErrorCode(g_dismLogErrorCode));
+        }
+        if (exitCode != 0) {
+            if (g_dismLogErrorCode && dismLogTrustworthy) d = DIAG_DISM_FAILED;
+            else if (d != DIAG_SOURCE_MISSING) d = DIAG_OTHER_ERROR;
+        }
+        else if (g_dismLogErrorCode && dismLogTrustworthy) {
+            /* A current-run DISM error record conflicts with a successful process exit.
+               Do not report a clean/repair-success result from conflicting evidence. */
+            d = DIAG_INCONCLUSIVE;
+        }
+        else if (d == DIAG_NONE || d == DIAG_OTHER_ERROR) {
+            d = DIAG_INCONCLUSIVE;
+        }
     }
-    if (isSfc && (d == DIAG_NONE || d == DIAG_SFC_CLEAN)) {
+
+    if (isSfc) {
         int cbsDiagnostic = ClassifySfcFromCbs();
-        if (cbsDiagnostic != DIAG_NONE) d = cbsDiagnostic;
-    }
-    LogText(L"--- Diagnostic summary ---");
-    if (d == DIAG_SOURCE_MISSING) {
-        LogText(L"Finding: Required repair source files could not be found.");
-        LogText(L"Suggested action: Check Windows Update connectivity or provide a matching Windows repair source.");
-    }
-    else if (d == DIAG_DISM_HEALTHY) LogText(L"Finding: DISM reported no component store corruption.");
-    else if (d == DIAG_DISM_REPAIRABLE) LogText(L"Finding: DISM reported component store corruption that is repairable.");
-    else if (d == DIAG_DISM_NONREPAIRABLE) LogText(L"Finding: DISM reported component store corruption that it cannot repair.");
-    else if (d == DIAG_DISM_REPAIR_SUCCESS) LogText(L"Finding: DISM reported that the restore operation completed successfully.");
-    else if (d == DIAG_DISM_FAILED) {
-        wchar_t codeLine[128];
-        StringCchPrintfW(codeLine, _countof(codeLine), L"DISM HRESULT: 0x%08lX", g_dismLogErrorCode);
-        LogText(L"Finding: DISM reported an error during the current operation.");
-        LogText(DescribeDismErrorCode(g_dismLogErrorCode));
-        LogText(codeLine);
-        LogText(L"Technical log: C:\\Windows\\Logs\\DISM\\dism.log");
-    }
-    else if (d == DIAG_SFC_CLEAN) LogText(L"Finding: SFC reported no Windows system-file integrity violations.");
-    else if (d == DIAG_SFC_REPAIRED) LogText(L"Finding: SFC found corrupt system files and successfully repaired them.");
-    else if (d == DIAG_SFC_PARTIAL) {
-        LogText(L"Finding: SFC found corrupt system files but could not repair some of them.");
-        LogText(L"Suggested action: Run DISM RestoreHealth, then run SFC /scannow again.");
-        LogText(L"Additional technical details are recorded in the Windows servicing logs.");
-    }
-    else if (d == DIAG_SFC_FAILED) {
-        LogText(L"Finding: SFC could not complete the requested operation.");
-        LogText(L"Suggested action: Review the error details. If the problem persists, run the scan from Windows Recovery Environment.");
-        LogText(L"Additional technical details are recorded in the Windows servicing logs.");
-    }
-    else if (exitCode != 0) {
-        LogText(L"Finding: The command returned a non-zero exit code; the specific cause was not identified automatically.");
-        if (isSfc) {
-            LogText(L"Additional technical details are recorded in the Windows servicing logs.");
+        if (g_concurrentServicingDetected)
+            LogText(L"NOTE: Another Windows servicing client was detected. CBS.log evidence was not used for automatic SFC attribution.");
+        BOOL outputIsDefinitive = (d == DIAG_SFC_CLEAN || d == DIAG_SFC_REPAIRED ||
+            d == DIAG_SFC_PARTIAL || d == DIAG_SFC_FAILED);
+        BOOL cbsIsDefinitive = (cbsDiagnostic == DIAG_SFC_CLEAN ||
+            cbsDiagnostic == DIAG_SFC_REPAIRED || cbsDiagnostic == DIAG_SFC_PARTIAL);
+
+        if (exitCode != 0 && d != DIAG_SFC_PARTIAL && d != DIAG_SFC_FAILED) {
+            d = DIAG_SFC_FAILED;
         }
-        else {
-            LogText(L"Technical log: C:\\Windows\\Logs\\DISM\\dism.log");
+        else if (outputIsDefinitive && cbsIsDefinitive && d != cbsDiagnostic) {
+            /* Conflicting authoritative sources must never be reported as healthy. */
+            d = DIAG_INCONCLUSIVE;
+        }
+        else if (!outputIsDefinitive && exitCode == 0) {
+            /* SFC console text is localized on some Windows installations. When the
+               command completed successfully and the current-run CBS transaction
+               independently contains a complete, classifiable SFC result, use that
+               result instead of returning INCONCLUSIVE solely because the console
+               wording was not recognized. Missing or incomplete CBS evidence remains
+               inconclusive; it is never treated as a clean result. */
+            if (cbsIsDefinitive)
+                d = cbsDiagnostic;
+            else
+                d = DIAG_INCONCLUSIVE;
         }
     }
-    else if (isSfc) {
-        LogText(L"Finding: SFC scan completed successfully.");
-        LogText(L"The exact integrity result was not available for automatic classification.");
+    else if (exitCode != 0 && d != DIAG_DISM_FAILED && d != DIAG_SOURCE_MISSING && d != DIAG_OTHER_ERROR) {
+        d = DIAG_OTHER_ERROR;
+    }
+
+    RecordOperationDiagnostic(label, exitCode, d);
+}
+
+static void RecordOperationDiagnostic(const wchar_t* label, DWORD exitCode, int diagnostic)
+{
+    OPERATION_DIAGNOSTIC* item;
+    if (g_operationDiagnosticCount >= MAX_OPERATION_DIAGNOSTICS) return;
+    item = &g_operationDiagnostics[g_operationDiagnosticCount++];
+    ZeroMemory(item, sizeof(*item));
+    if (label) StringCchCopyW(item->label, _countof(item->label), label);
+    item->exitCode = exitCode;
+    item->diagnostic = diagnostic;
+}
+
+static void LogOverallDiagnosticSummary(BOOL stopped)
+{
+    int i;
+    BOOL hasFailure = FALSE;
+    BOOL hasRepair = FALSE;
+    BOOL hasDetectedIssue = FALSE;
+    BOOL hasUnknown = FALSE;
+
+    LogText(L"");
+    LogText(L"============================================================");
+    LogText(L"DIAGNOSTIC RESULT");
+    LogText(L"============================================================");
+
+    if (g_operationDiagnosticCount == 0) hasUnknown = TRUE;
+
+    for (i = 0; i < g_operationDiagnosticCount; ++i) {
+        const OPERATION_DIAGNOSTIC* item = &g_operationDiagnostics[i];
+        const wchar_t* result = L"Result inconclusive";
+        int d = item->diagnostic;
+        if (d == DIAG_DISM_HEALTHY) result = L"No component store corruption detected";
+        else if (d == DIAG_SFC_CLEAN) result = L"No system file integrity violations found";
+        else if (d == DIAG_DISM_REPAIRABLE) { result = L"Component store corruption detected"; hasDetectedIssue = TRUE; }
+        else if (d == DIAG_DISM_NONREPAIRABLE) { result = L"Component store corruption could not be repaired"; hasFailure = TRUE; }
+        else if (d == DIAG_DISM_REPAIR_SUCCESS || d == DIAG_SFC_REPAIRED) { result = L"Corruption detected and repaired"; hasRepair = TRUE; }
+        else if (d == DIAG_SFC_PARTIAL) { result = L"Some corrupted system files could not be repaired"; hasFailure = TRUE; }
+        else if (d == DIAG_SFC_FAILED || d == DIAG_DISM_FAILED || d == DIAG_SOURCE_MISSING || d == DIAG_OTHER_ERROR) {
+            result = L"Operation failed; review the diagnostic log"; hasFailure = TRUE;
+        }
+        else if (d == DIAG_INCONCLUSIVE || d == DIAG_NONE) hasUnknown = TRUE;
+
+        {
+            wchar_t line[320];
+            StringCchPrintfW(line, _countof(line), L"%s: %s",
+                item->label[0] ? item->label : L"Operation", result);
+            LogText(line);
+        }
+    }
+
+    LogText(L"------------------------------------------------------------");
+    if (stopped) {
+        LogText(L"OVERALL RESULT: INCOMPLETE");
+        LogText(L"The operation was stopped before all selected steps were completed.");
+    }
+    else if (hasFailure) {
+        LogText(L"OVERALL RESULT: ISSUES REQUIRE ATTENTION");
+    }
+    else if (hasUnknown) {
+        LogText(L"OVERALL RESULT: INCONCLUSIVE");
+        LogText(L"Available command output and current-run log data did not establish a reliable result.");
+    }
+    else if (hasRepair) {
+        LogText(L"OVERALL RESULT: REPAIR COMPLETED");
+        LogText(L"A repair was reported as successful. Run a follow-up scan to verify the final state.");
+    }
+    else if (hasDetectedIssue) {
+        LogText(L"OVERALL RESULT: ISSUES DETECTED");
     }
     else {
-        LogText(L"Finding: The process completed with exit code 0. No specific health result was recognized in its output.");
-        LogText(L"Technical log: C:\\Windows\\Logs\\DISM\\dism.log");
+        LogText(L"OVERALL RESULT: NO ISSUES DETECTED");
     }
-    if (exitCode != 0 || d == DIAG_SFC_PARTIAL || d == DIAG_SFC_FAILED ||
-        d == DIAG_DISM_REPAIRABLE || d == DIAG_DISM_NONREPAIRABLE || d == DIAG_DISM_FAILED || d == DIAG_SOURCE_MISSING || d == DIAG_OTHER_ERROR) {
-        LogText(L"Note: Review the raw command output above for full technical details.");
-    }
+    LogText(L"============================================================");
 }
 
 static void FlushCommandOutputLine(const wchar_t* line, wchar_t* lastProgressValue, size_t valueCount)
@@ -687,6 +943,7 @@ static void SetBusy(BOOL busy)
     if (g_statusDot) InvalidateRect(g_statusDot, NULL, TRUE);
 }
 
+
 static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* label)
 {
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -704,6 +961,7 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
     ZeroMemory(&si, sizeof(si));
     ZeroMemory(&pi, sizeof(pi));
     InterlockedExchange(&g_detectedDiagnostic, DIAG_NONE);
+    g_dismLogRotationDetected = FALSE;
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_PROGRESS_RESET, 0, 0);
 
     outputLine = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096 * sizeof(wchar_t));
@@ -752,23 +1010,70 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
     CloseHandle(wr);
     wr = NULL;
 
-    for (;;) {
-        char bytes[2048];
-        DWORD got = 0;
-        BOOL readOk = ReadFile(rd, bytes, sizeof(bytes), &got, NULL);
-        if (readOk && got > 0) {
-            int count = MultiByteToWideChar(CP_OEMCP, 0, bytes, (int)got, wide, 4095);
-            if (count <= 0)
-                count = MultiByteToWideChar(CP_ACP, 0, bytes, (int)got, wide, 4095);
-            if (count > 0) {
-                ProcessCommandOutput(wide, (size_t)count, outputLine,
-                    4096, &outputLineLength,
-                    lastProgressValue, _countof(lastProgressValue));
+    {
+        ULONGLONG processExitObservedAt = 0;
+        BOOL pipeErrorLogged = FALSE;
+        for (;;) {
+            DWORD available = 0;
+            if (PeekNamedPipe(rd, NULL, 0, NULL, &available, NULL)) {
+                if (available > 0) {
+                    char bytes[2048];
+                    DWORD got = 0;
+                    DWORD request = available < sizeof(bytes) ? available : (DWORD)sizeof(bytes);
+                    if (ReadFile(rd, bytes, request, &got, NULL) && got > 0) {
+                        int count = MultiByteToWideChar(CP_OEMCP, 0, bytes, (int)got, wide, 4095);
+                        if (count <= 0)
+                            count = MultiByteToWideChar(CP_ACP, 0, bytes, (int)got, wide, 4095);
+                        if (count > 0) {
+                            ProcessCommandOutput(wide, (size_t)count, outputLine,
+                                4096, &outputLineLength,
+                                lastProgressValue, _countof(lastProgressValue));
+                        }
+                    }
+                    else if (GetLastError() == ERROR_BROKEN_PIPE) {
+                        break;
+                    }
+                    else {
+                        DWORD readError = GetLastError();
+                        if (!pipeErrorLogged) {
+                            StringCchPrintfW(line, 256,
+                                L"WARNING: Command output could not be read completely. Windows error: %lu", readError);
+                            LogText(line);
+                            pipeErrorLogged = TRUE;
+                        }
+                        Sleep(50);
+                    }
+                }
+                else {
+                    DWORD waitResult = WaitForSingleObject(pi.hProcess, 50);
+                    if (waitResult == WAIT_OBJECT_0) {
+                        if (!processExitObservedAt) processExitObservedAt = GetTickCount64();
+                        /* Allow a short drain period for buffered output. A child process
+                           that inherited the pipe must not keep this reader alive forever. */
+                        if (GetTickCount64() - processExitObservedAt >= 2000) break;
+                    }
+                    else if (waitResult == WAIT_FAILED && !pipeErrorLogged) {
+                        StringCchPrintfW(line, 256,
+                            L"WARNING: Could not query command process state. Windows error: %lu", GetLastError());
+                        LogText(line);
+                        pipeErrorLogged = TRUE;
+                        Sleep(50);
+                    }
+                }
             }
-        }
-        else {
-            if (!readOk && GetLastError() == ERROR_BROKEN_PIPE) break;
-            if (!readOk) break;
+            else {
+                DWORD pipeError = GetLastError();
+                if (pipeError == ERROR_BROKEN_PIPE) break;
+                if (!pipeErrorLogged) {
+                    StringCchPrintfW(line, 256,
+                        L"WARNING: Command output pipe polling failed. Windows error: %lu", pipeError);
+                    LogText(line);
+                    pipeErrorLogged = TRUE;
+                }
+                /* Do not spin if output capture is unavailable. The active repair
+                   process is still allowed to finish; it is never force-terminated. */
+                if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) break;
+            }
         }
     }
     if (outputLineLength > 0) {
@@ -854,6 +1159,8 @@ static BOOL RunSfcConPty(void)
     size_t outputLineLength = 0;
     int escapeState = 0;
     BOOL success = FALSE, attributesInitialized = FALSE;
+    BOOL outputPipeErrorLogged = FALSE;
+    ULONGLONG processExitObservedAt = 0;
     DWORD exitCode = 1;
     HRESULT hr;
     HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -928,7 +1235,14 @@ static BOOL RunSfcConPty(void)
     for (;;) {
         DWORD available = 0;
         if (!PeekNamedPipe(outputRead, NULL, 0, NULL, &available, NULL)) {
-            if (GetLastError() == ERROR_BROKEN_PIPE) break;
+            DWORD pipeError = GetLastError();
+            if (pipeError == ERROR_BROKEN_PIPE) break;
+            if (!outputPipeErrorLogged) {
+                StringCchPrintfW(line, 256,
+                    L"WARNING: SFC progress output could not be read. Windows error: %lu", pipeError);
+                LogText(line);
+                outputPipeErrorLogged = TRUE;
+            }
             if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) break;
             continue;
         }
@@ -942,9 +1256,32 @@ static BOOL RunSfcConPty(void)
                     outputLine, 4096, &outputLineLength,
                     lastProgressValue, _countof(lastProgressValue), &escapeState);
             }
+            else {
+                DWORD readError = GetLastError();
+                if (readError != ERROR_NO_DATA && !outputPipeErrorLogged) {
+                    StringCchPrintfW(line, 256,
+                        L"WARNING: SFC progress output read failed. Windows error: %lu", readError);
+                    LogText(line);
+                    outputPipeErrorLogged = TRUE;
+                }
+                Sleep(50);
+            }
         }
-        else if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
-            break;
+        else {
+            DWORD waitResult = WaitForSingleObject(pi.hProcess, 50);
+            if (waitResult == WAIT_OBJECT_0) {
+                if (!processExitObservedAt) processExitObservedAt = GetTickCount64();
+                /* Drain any buffered final SFC output, but do not wait forever
+                   if another inherited handle keeps the pseudo-console pipe open. */
+                if (GetTickCount64() - processExitObservedAt >= 2000) break;
+            }
+            else if (waitResult == WAIT_FAILED && !outputPipeErrorLogged) {
+                StringCchPrintfW(line, 256,
+                    L"WARNING: Could not query SFC process state. Windows error: %lu", GetLastError());
+                LogText(line);
+                outputPipeErrorLogged = TRUE;
+                Sleep(50);
+            }
         }
     }
     if (outputLineLength) {
@@ -1034,7 +1371,13 @@ static DWORD WINAPI Worker(void* parameter)
     int operation = args->operation;
     BOOL ok;
     free(args);
+    g_operationDiagnosticCount = 0;
+    ZeroMemory(g_operationDiagnostics, sizeof(g_operationDiagnostics));
 
+    /* Capture external servicing activity once, before this workflow launches
+       its own DISM/SFC processes. Do not re-scan between steps: TrustedInstaller
+       may remain active after a command started by this application. */
+    g_concurrentServicingDetected = IsOtherServicingClientRunning();
     LogText(L"============================================================");
     LogText(L"Windows System Repair Manager - operation started");
     {
@@ -1046,12 +1389,16 @@ static DWORD WINAPI Worker(void* parameter)
     ok = RunOperation(operation);
     LogText(L"");
     if (IsCancellationRequested()) {
-        LogText(L"Stop request completed. The active DISM/SFC command finished; no remaining repair steps were started.");
+        LogText(L"STOP COMPLETED");
+        LogText(L"The current command finished.");
+        LogText(L"Remaining repair steps were skipped.");
+        LogOverallDiagnosticSummary(TRUE);
         PostMessageW(g_hwnd, WM_OPERATION_DONE, 2, 0);
     }
     else {
         LogText(ok ? L"RESULT: Operation completed successfully."
             : L"RESULT: Operation did not complete successfully. Check the command exit code and diagnostic messages above. A non-zero exit code indicates that the command reported a problem; it does not by itself identify the cause.");
+        LogOverallDiagnosticSummary(FALSE);
         PostMessageW(g_hwnd, WM_OPERATION_DONE, (WPARAM)ok, 0);
     }
     return 0;
@@ -1668,7 +2015,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
                     InterlockedExchange(&g_cancelRequested, 1);
                     EnableWindow(g_cancelButton, FALSE);
                     SetWindowTextW(g_status, L"Stop requested - waiting for current command...");
-                    LogText(L"STOP REQUESTED: the active DISM/SFC command will not be force-terminated. The workflow will stop after the current command finishes; remaining repair steps will be skipped.");
+                    LogText(L"STOP REQUESTED");
+                    LogText(L"The current DISM/SFC command will finish normally.");
+                    LogText(L"Remaining repair steps will be skipped.");
                 }
             }
         }
@@ -1762,14 +2111,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
     case WM_CLOSE:
         if (g_worker) {
-            int answer = MessageBoxW(hwnd,
-                L"A DISM/SFC command is still running. It cannot be safely interrupted by closing this window.\n\nChoose Yes to request a stop after the current command finishes. Keep the application open until the command has completed. Choose No to continue waiting without requesting a stop.",
-                L"Operation in progress", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
-            if (answer == IDYES && !IsCancellationRequested()) {
-                InterlockedExchange(&g_cancelRequested, 1);
-                if (g_cancelButton) EnableWindow(g_cancelButton, FALSE);
-                if (g_status) SetWindowTextW(g_status, L"Stop requested - waiting for current command...");
-                LogText(L"STOP REQUESTED from the window-close prompt. The application will remain open until the current DISM/SFC command finishes.");
+            if (IsCancellationRequested()) {
+                MessageBoxW(hwnd,
+                    L"A safe stop has already been requested. The active DISM/SFC command must finish before the application can close. Keep the application open until the operation completes.",
+                    L"Stop already requested", MB_ICONINFORMATION | MB_OK);
+                return 0;
+            }
+            {
+                int answer = MessageBoxW(hwnd,
+                    L"A DISM/SFC command is still running. It cannot be safely interrupted by closing this window.\n\nChoose Yes to request a stop after the current command finishes. Keep the application open until the command has completed. Choose No to continue waiting without requesting a stop.",
+                    L"Operation in progress", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2);
+                if (answer == IDYES) {
+                    InterlockedExchange(&g_cancelRequested, 1);
+                    if (g_cancelButton) EnableWindow(g_cancelButton, FALSE);
+                    if (g_status) SetWindowTextW(g_status, L"Stop requested - waiting for current command...");
+                    LogText(L"STOP REQUESTED");
+                    LogText(L"The application will remain open until the current command finishes.");
+                }
             }
             return 0;
         }
