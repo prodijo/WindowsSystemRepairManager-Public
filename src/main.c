@@ -52,7 +52,7 @@ static wchar_t* g_eventLogBuffer = NULL;
 static size_t g_eventLogLength = 0, g_eventLogCapacity = 0;
 static HANDLE g_worker;
 static HFONT g_font, g_fontBold, g_fontSmall, g_fontMono;
-static HBRUSH g_bgBrush, g_cardBrush, g_logBrush;
+static HBRUSH g_bgBrush, g_cardBrush, g_logBrush, g_headerBrush;
 static BOOL g_busy = FALSE;
 static volatile LONG g_cancelRequested = 0;
 
@@ -1231,8 +1231,11 @@ static void LayoutControls(HWND hwnd)
 #undef MOVE_IF_VALID
     }
 
-    /* Redraw once after all child controls have their final rectangles. */
-    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+    /* Repaint the parent background as well as all child controls after a resize.
+       The header uses transparent STATIC controls, so suppressing background
+       erasure here can leave stale white control rectangles after restore. */
+    RedrawWindow(hwnd, NULL, NULL,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static LRESULT CALLBACK LogViewProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -1570,6 +1573,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         g_bgBrush = CreateSolidBrush(COLOR_BG);
         g_cardBrush = CreateSolidBrush(COLOR_CARD);
         g_logBrush = CreateSolidBrush(COLOR_LOG_BG);
+        g_headerBrush = CreateSolidBrush(COLOR_HEADER);
 
         LogText(L"Windows System Repair Manager " APP_VERSION);
         LogText(L"Administrator privileges are active.");
@@ -1617,9 +1621,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         HDC dc = (HDC)wParam;
         HWND control = (HWND)lParam;
         if (control == g_title || control == g_subtitle) {
-            SetBkMode(dc, TRANSPARENT);
+            /* Paint the header controls with an explicit opaque header background.
+               A NULL_BRUSH with transparent STATIC controls can leave white
+               rectangles after the window is minimized and restored. */
+            SetBkMode(dc, OPAQUE);
+            SetBkColor(dc, COLOR_HEADER);
             SetTextColor(dc, RGB(255, 255, 255));
-            return (LRESULT)GetStockObject(NULL_BRUSH);
+            return (LRESULT)(g_headerBrush ? g_headerBrush : GetStockObject(BLACK_BRUSH));
         }
         SetBkMode(dc, TRANSPARENT);
         if (control == g_operationStatus) {
@@ -1777,6 +1785,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if (g_bgBrush) DeleteObject(g_bgBrush);
         if (g_cardBrush) DeleteObject(g_cardBrush);
         if (g_logBrush) DeleteObject(g_logBrush);
+        if (g_headerBrush) DeleteObject(g_headerBrush);
         PostQuitMessage(0);
         return 0;
     }
