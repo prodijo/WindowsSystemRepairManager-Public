@@ -1,8 +1,57 @@
+// Microsoft Visual C++ generated resource script.
+//
+#pragma code_page(65001)
+
 #include "resource.h"
 
-IDI_APP ICON "resources\\app.ico"
+#define APSTUDIO_READONLY_SYMBOLS
+/////////////////////////////////////////////////////////////////////////////
+//
+// Generated from the TEXTINCLUDE 2 resource.
+//
+#include "winres.h"
 
-1 VERSIONINFO
+/////////////////////////////////////////////////////////////////////////////
+#undef APSTUDIO_READONLY_SYMBOLS
+
+/////////////////////////////////////////////////////////////////////////////
+// English (United States) resources
+
+#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENU)
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+#ifdef APSTUDIO_INVOKED
+/////////////////////////////////////////////////////////////////////////////
+//
+// TEXTINCLUDE
+//
+
+1 TEXTINCLUDE 
+BEGIN
+    "resource.h\0"
+END
+
+2 TEXTINCLUDE 
+BEGIN
+    "#include ""winres.h""\r\n"
+    "\0"
+END
+
+3 TEXTINCLUDE 
+BEGIN
+    "\r\n"
+    "\0"
+END
+
+#endif    // APSTUDIO_INVOKED
+
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Version
+//
+
+VS_VERSION_INFO VERSIONINFO
  FILEVERSION 1,0,8,0
  PRODUCTVERSION 1,0,8,0
  FILEFLAGSMASK 0x3fL
@@ -17,20 +66,55 @@ IDI_APP ICON "resources\\app.ico"
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
-        BLOCK "040904B0"
+        BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Jorma Rodionoff\0"
-            VALUE "FileDescription", "Windows System Repair Manager\0"
-            VALUE "FileVersion", "1.0.8.0\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 Jorma Rodionoff.\0"
-            VALUE "InternalName", "WindowsSystemRepairManager\0"
-            VALUE "OriginalFilename", "WindowsSystemRepairManager.exe\0"
-            VALUE "ProductName", "Windows System Repair Manager\0"
-            VALUE "ProductVersion", "1.0.8.0\0"
+            VALUE "CompanyName", "Jorma Rodionoff"
+            VALUE "FileDescription", "Windows System Repair Manager"
+            VALUE "FileVersion", "1.0.8.0"
+            VALUE "InternalName", "WindowsSystemRepairManager"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Jorma Rodionoff."
+            VALUE "OriginalFilename", "WindowsSystemRepairManager.exe"
+            VALUE "ProductName", "Windows System Repair Manager"
+            VALUE "ProductVersion", "1.0.8.0"
         END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x0409, 1200
+        VALUE "Translation", 0x409, 1200
     END
 END
+
+#endif    // English (United States) resources
+/////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Finnish (Finland) resources
+
+#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_FIN)
+LANGUAGE LANG_FINNISH, SUBLANG_DEFAULT
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Icon
+//
+
+// Icon with lowest ID value placed first to ensure application icon
+// remains consistent on all systems.
+IDI_APP                 ICON                    "resources\\app.ico"
+
+#endif    // Finnish (Finland) resources
+/////////////////////////////////////////////////////////////////////////////
+
+
+
+#ifndef APSTUDIO_INVOKED
+/////////////////////////////////////////////////////////////////////////////
+//
+// Generated from the TEXTINCLUDE 3 resource.
+//
+
+
+/////////////////////////////////////////////////////////////////////////////
+#endif    // not APSTUDIO_INVOKED
+
