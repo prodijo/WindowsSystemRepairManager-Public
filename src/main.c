@@ -1508,23 +1508,32 @@ static void LayoutControls(HWND hwnd)
      *   an unnecessarily tall minimum window.
      * - Keep all command buttons and the footer inside the client area.
      */
-    if (height < 700) {
-        bodyY = 126;
+    if (height < 600) {
+        /* Emergency compact mode for exceptionally short work areas. */
+        bodyY = 116;
         buttonH = 54;
+        buttonGap = 4;
+        hintH = 56;
+    }
+    else if (height < 680) {
+        /* Compact mode for 720p-class displays after reserving the taskbar. */
+        bodyY = 120;
+        buttonH = 64;
         buttonGap = 5;
-        hintH = 42;
+        hintH = 60;
     }
     else if (height < 780) {
+        /* Standard layout: allow descriptions to use two readable lines. */
         bodyY = 132;
-        buttonH = 62;
+        buttonH = 72;
         buttonGap = 6;
-        hintH = 48;
+        hintH = 64;
     }
     else {
         bodyY = 142;
-        buttonH = 74;
+        buttonH = 78;
         buttonGap = 8;
-        hintH = 62;
+        hintH = 66;
     }
 
     margin = (width >= 1200) ? 28 : (width >= 960 ? 20 : 14);
@@ -1551,11 +1560,12 @@ static void LayoutControls(HWND hwnd)
         rowGap = 5;
     }
 
-    buttonY = bodyY + 60;
+    buttonY = bodyY + ((height < 600) ? 56 : 60);
     hintY = buttonY + 5 * (buttonH + buttonGap) + 2;
     logTop = bodyY + 40;
     actionY = height - 72;
-    footerY = height - 25;
+    /* Keep the footer below the hint text rather than overlapping its last line. */
+    footerY = height - 23;
     logBottom = actionY - 94;
     if (logBottom < logTop + 90) logBottom = logTop + 90;
 
@@ -1908,7 +1918,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
         g_hint = CreateControl(hwnd, L"STATIC",
             L"Before starting: save your work and keep the PC connected to power. RestoreHealth can take a long time.",
-            SS_LEFT, 0);
+            SS_LEFT | SS_NOPREFIX, 0);
 
         g_log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY |
@@ -2139,16 +2149,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         if (GetMonitorInfoW(monitor, &mi)) {
             int workW = mi.rcWork.right - mi.rcWork.left;
             int workH = mi.rcWork.bottom - mi.rcWork.top;
-            /* Leave room for the taskbar and window frame on smaller displays. */
-            mmi->ptMinTrackSize.x = (workW - 32 < 960) ? workW - 32 : 960;
-            mmi->ptMinTrackSize.y = (workH - 48 < 640) ? workH - 48 : 640;
+            /* Preferred minimum keeps all labels readable. On smaller displays,
+               allow the window to use the available work area and switch to compact layout. */
+            mmi->ptMinTrackSize.x = (workW - 24 < 960) ? workW - 24 : 960;
+            mmi->ptMinTrackSize.y = (workH - 24 < 760) ? workH - 24 : 760;
+
+            /* Never enforce a minimum larger than the monitor's available work area.
+               Keep a small positive tracking floor only for exceptionally tiny displays. */
+            if (mmi->ptMinTrackSize.x < 320)
+                mmi->ptMinTrackSize.x = (workW > 344) ? 320 : ((workW > 24) ? workW - 24 : 300);
+            if (mmi->ptMinTrackSize.y < 320)
+                mmi->ptMinTrackSize.y = (workH > 344) ? 320 : ((workH > 24) ? workH - 24 : 300);
         }
         else {
             mmi->ptMinTrackSize.x = 900;
             mmi->ptMinTrackSize.y = 620;
         }
-        if (mmi->ptMinTrackSize.x < 720) mmi->ptMinTrackSize.x = 720;
-        if (mmi->ptMinTrackSize.y < 520) mmi->ptMinTrackSize.y = 520;
         return 0;
     }
 
@@ -2303,13 +2319,34 @@ int WINAPI wWinMain(
         RECT workArea;
         int windowW = 1180, windowH = 840;
         int x, y;
-        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0)) {
+        BOOL workAreaKnown = SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+        if (workAreaKnown) {
             int workW = workArea.right - workArea.left;
             int workH = workArea.bottom - workArea.top;
-            if (windowW > workW - 24) windowW = workW - 24;
-            if (windowH > workH - 24) windowH = workH - 24;
-            if (windowW < 720) windowW = 720;
-            if (windowH < 520) windowH = 520;
+            int usableW = workW - 24;
+            int usableH = workH - 24;
+
+            /* Warn only when the display cannot accommodate even the absolute
+               compact layout. Do not warn merely because the preferred size
+               must be reduced to fit a 720p or similarly sized display. */
+            if (usableW < 720 || usableH < 620) {
+                MessageBoxW(NULL,
+                    L"The available display area is smaller than the minimum usable size for Windows System Repair Manager.\n\n"
+                    L"The application will open using the available space, but some controls or text may not fit. "
+                    L"Increase the display resolution, use display scaling of 100%, or make more screen space available.",
+                    L"Limited display space", MB_ICONWARNING | MB_OK);
+            }
+
+            if (windowW > usableW) windowW = usableW;
+            if (windowH > usableH) windowH = usableH;
+
+            /* Prefer a readable minimum when the monitor can provide it. */
+            if (usableW >= 960 && windowW < 960) windowW = 960;
+            if (usableH >= 760 && windowH < 760) windowH = 760;
+
+            if (windowW < 520) windowW = (workW > 80) ? workW - 24 : workW;
+            if (windowH < 420) windowH = (workH > 80) ? workH - 24 : workH;
+
             x = workArea.left + (workW - windowW) / 2;
             y = workArea.top + (workH - windowH) / 2;
         }
