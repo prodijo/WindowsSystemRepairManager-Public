@@ -103,3 +103,17 @@ Version 1.0.9.0 is a development build. The Release x64 build has completed succ
 ---
 
 Source code and project information are available in this repository.
+
+## Download
+
+**Download the latest version:**
+
+Go to [Releases](../../releases/latest) and download
+the ZIP package under **Assets**.
+
+### Installation
+1. Download the ZIP package.
+2. Extract all files to a folder.
+3. Run `WindowsSystemRepairManager.exe` as Administrator.
+
+No installation is required.
