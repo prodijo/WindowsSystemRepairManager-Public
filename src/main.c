@@ -47,7 +47,7 @@
 static HWND g_hwnd, g_log, g_status, g_progress;
 static HWND g_buttons[5], g_title, g_subtitle, g_leftHeading, g_rightHeading;
 static HWND g_hint, g_footer, g_clearButton, g_saveButton, g_viewButton, g_cancelButton, g_statusDot;
-static HWND g_operationStatus;
+static HWND g_operationStatus, g_operationCommand;
 static HWND g_logViewWindow, g_logViewEdit;
 static wchar_t* g_eventLogBuffer = NULL;
 static size_t g_eventLogLength = 0, g_eventLogCapacity = 0;
@@ -56,6 +56,10 @@ static HFONT g_font, g_fontBold, g_fontSmall, g_fontMono;
 static HBRUSH g_bgBrush, g_cardBrush, g_logBrush, g_headerBrush;
 static BOOL g_busy = FALSE;
 static volatile LONG g_cancelRequested = 0;
+#define STOP_REASON_NONE 0
+#define STOP_REASON_DISM_NOT_VERIFIED 1
+#define STOP_REASON_SFC_NOT_VERIFIED 2
+static volatile LONG g_stopReason = STOP_REASON_NONE;
 
 static BOOL IsCancellationRequested(void);
 
@@ -723,6 +727,20 @@ static void RecordOperationDiagnostic(const wchar_t* label, DWORD exitCode, int 
     item->diagnostic = diagnostic;
 }
 
+/* Return the most recently classified operation result. The worker thread is the
+   sole writer while an operation is running, so no additional lock is required. */
+static int GetLastOperationDiagnostic(void)
+{
+    if (g_operationDiagnosticCount <= 0) return DIAG_NONE;
+    return g_operationDiagnostics[g_operationDiagnosticCount - 1].diagnostic;
+}
+
+static BOOL IsSfcResultAcceptable(void)
+{
+    int diagnostic = GetLastOperationDiagnostic();
+    return diagnostic == DIAG_SFC_CLEAN || diagnostic == DIAG_SFC_REPAIRED;
+}
+
 static void LogOverallDiagnosticSummary(BOOL stopped)
 {
     int i;
@@ -939,7 +957,9 @@ static void SetBusy(BOOL busy)
     }
     if (g_status) SetWindowTextW(g_status, busy ? L"Running - do not shut down Windows" : L"Ready");
     if (!busy && g_operationStatus)
-        SetWindowTextW(g_operationStatus, L"READY  |  Select an operation");
+        SetWindowTextW(g_operationStatus, L"READY");
+    if (!busy && g_operationCommand)
+        SetWindowTextW(g_operationCommand, L"Select an operation");
     if (g_statusDot) InvalidateRect(g_statusDot, NULL, TRUE);
 }
 
@@ -1113,7 +1133,27 @@ static BOOL RunDism(const wchar_t* args, const wchar_t* label)
         return FALSE;
     }
 
-    return RunCommand(L"C:\\Windows\\System32\\dism.exe", localizedArgs, label);
+    {
+        BOOL commandSucceeded = RunCommand(L"C:\\Windows\\System32\\dism.exe", localizedArgs, label);
+        BOOL isRestoreHealth = wcsstr(args, L"/RestoreHealth") != NULL;
+        if (isRestoreHealth) {
+            int diagnostic = GetLastOperationDiagnostic();
+            if (!commandSucceeded || diagnostic != DIAG_DISM_REPAIR_SUCCESS) {
+                InterlockedExchange(&g_stopReason, STOP_REASON_DISM_NOT_VERIFIED);
+                LogText(L"RESTOREHEALTH NOT VERIFIED: the process did not produce all required success evidence.");
+                if (diagnostic == DIAG_INCONCLUSIVE || diagnostic == DIAG_NONE) {
+                    LogText(L"The DISM result is inconclusive. The full repair sequence will stop here; SFC will not be started automatically.");
+                }
+                else {
+                    LogText(L"DISM did not report a verified successful RestoreHealth result. The full repair sequence will stop here; SFC will not be started automatically.");
+                }
+                LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again.");
+                return FALSE;
+            }
+            LogText(L"RESTOREHEALTH VERIFIED: DISM returned exit code 0 and its output reported successful restoration. No conflicting DISM log error was detected where log attribution was available.");
+        }
+        return commandSucceeded;
+    }
 }
 
 static void StripAndProcessTerminalText(const wchar_t* input, size_t count,
@@ -1295,6 +1335,12 @@ static BOOL RunSfcConPty(void)
     LogText(success ? L"Command completed successfully." :
         L"ERROR: Command returned a non-zero exit code. Review the diagnostic output above and the Windows servicing logs for details.");
     LogDiagnosticSummary(L"SFC /scannow", exitCode);
+    if (success && !IsSfcResultAcceptable()) {
+        success = FALSE;
+        InterlockedExchange(&g_stopReason, STOP_REASON_SFC_NOT_VERIFIED);
+        LogText(L"SFC RESULT NOT VERIFIED: the command did not produce a recognized clean or successfully repaired result.");
+        LogText(L"The repair sequence will stop. Review the SFC output and CBS.log before attempting another repair.");
+    }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     /* The child has exited; it is now safe to close the ConPTY input side. */
     if (inputWrite) { CloseHandle(inputWrite); inputWrite = NULL; }
@@ -1328,7 +1374,18 @@ cleanup:
 
 static BOOL RunSfc(void)
 {
-    return RunSfcConPty();
+    BOOL commandSucceeded = RunSfcConPty();
+    if (commandSucceeded && !IsSfcResultAcceptable()) {
+        InterlockedExchange(&g_stopReason, STOP_REASON_SFC_NOT_VERIFIED);
+        LogText(L"SFC RESULT NOT VERIFIED: no definitive successful SFC result was recorded.");
+        LogText(L"No further repair steps will be started automatically.");
+        return FALSE;
+    }
+    if (!commandSucceeded) {
+        InterlockedExchange(&g_stopReason, STOP_REASON_SFC_NOT_VERIFIED);
+        LogText(L"SFC did not complete with a verified successful result. No further repair steps will be started automatically.");
+    }
+    return commandSucceeded;
 }
 
 static BOOL IsCancellationRequested(void)
@@ -1372,6 +1429,7 @@ static DWORD WINAPI Worker(void* parameter)
     BOOL ok;
     free(args);
     g_operationDiagnosticCount = 0;
+    InterlockedExchange(&g_stopReason, STOP_REASON_NONE);
     ZeroMemory(g_operationDiagnostics, sizeof(g_operationDiagnostics));
 
     /* Capture external servicing activity once, before this workflow launches
@@ -1560,7 +1618,7 @@ static void LayoutControls(HWND hwnd)
         rowGap = 5;
     }
 
-    buttonY = bodyY + ((height < 600) ? 56 : 60);
+    buttonY = bodyY + ((height < 600) ? 72 : 76);
     hintY = buttonY + 5 * (buttonH + buttonGap) + 2;
     logTop = bodyY + 40;
     actionY = height - 72;
@@ -1576,7 +1634,8 @@ static void LayoutControls(HWND hwnd)
         DEFER_MOVE(g_subtitle, margin + 1, 67, width - margin * 2, 25);
         DEFER_MOVE(g_leftHeading, margin, bodyY, leftW, 28);
         DEFER_MOVE(g_rightHeading, rightX, bodyY, rightW, 28);
-        DEFER_MOVE(g_operationStatus, margin + 1, bodyY + 31, leftW - 2, 24);
+        DEFER_MOVE(g_operationStatus, margin + 1, bodyY + 30, leftW - 2, 20);
+        DEFER_MOVE(g_operationCommand, margin + 1, bodyY + 50, leftW - 2, 24);
         for (i = 0; i < 5; ++i)
             DEFER_MOVE(g_buttons[i], margin, buttonY + i * (buttonH + buttonGap), leftW, buttonH);
         DEFER_MOVE(g_hint, margin, hintY, leftW, hintH);
@@ -1602,7 +1661,8 @@ static void LayoutControls(HWND hwnd)
         MOVE_IF_VALID(g_subtitle, margin + 1, 67, width - margin * 2, 25);
         MOVE_IF_VALID(g_leftHeading, margin, bodyY, leftW, 28);
         MOVE_IF_VALID(g_rightHeading, rightX, bodyY, rightW, 28);
-        MOVE_IF_VALID(g_operationStatus, margin + 1, bodyY + 31, leftW - 2, 24);
+        MOVE_IF_VALID(g_operationStatus, margin + 1, bodyY + 30, leftW - 2, 20);
+        MOVE_IF_VALID(g_operationCommand, margin + 1, bodyY + 50, leftW - 2, 24);
         for (i = 0; i < 5; ++i)
             MOVE_IF_VALID(g_buttons[i], margin, buttonY + i * (buttonH + buttonGap), leftW, buttonH);
         MOVE_IF_VALID(g_hint, margin, hintY, leftW, hintH);
@@ -1911,7 +1971,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         g_subtitle = CreateControl(hwnd, L"STATIC", L"DISM and System File Checker  |  Guided Windows maintenance", SS_LEFT, 0);
         g_leftHeading = CreateControl(hwnd, L"STATIC", L"REPAIR OPERATIONS", SS_LEFT, 0);
         g_rightHeading = CreateControl(hwnd, L"STATIC", L"OPERATION LOG", SS_LEFT, 0);
-        g_operationStatus = CreateControl(hwnd, L"STATIC", L"READY  |  Select an operation", SS_LEFT | SS_CENTERIMAGE, 0);
+        g_operationStatus = CreateControl(hwnd, L"STATIC", L"READY", SS_LEFT | SS_CENTERIMAGE, 0);
+        g_operationCommand = CreateControl(hwnd, L"STATIC", L"Select an operation", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
 
         for (int i = 0; i < 5; ++i)
             g_buttons[i] = CreateControl(hwnd, L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, g_operations[i].id);
@@ -1942,6 +2003,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         SendMessageW(g_leftHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_rightHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_operationStatus, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        SendMessageW(g_operationCommand, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         SendMessageW(g_hint, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         if (g_log) {
             SendMessageW(g_log, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
@@ -2016,13 +2078,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         }
         SetBkMode(dc, TRANSPARENT);
         if (control == g_operationStatus) {
-            wchar_t stageText[320] = L"";
+            wchar_t stageText[96] = L"";
             GetWindowTextW(control, stageText, ARRAYSIZE(stageText));
             if (wcsstr(stageText, L"ERROR") || wcsstr(stageText, L"ERRORS")) SetTextColor(dc, RGB(190, 55, 55));
             else if (wcsstr(stageText, L"COMPLETED") || wcsstr(stageText, L"READY")) SetTextColor(dc, RGB(35, 125, 85));
             else SetTextColor(dc, COLOR_ACCENT);
         }
-        else SetTextColor(dc, (control == g_hint || control == g_footer) ? COLOR_MUTED : COLOR_TEXT);
+        else SetTextColor(dc, (control == g_operationCommand || control == g_hint || control == g_footer)
+            ? COLOR_MUTED : COLOR_TEXT);
         return (LRESULT)(g_bgBrush ? g_bgBrush : GetStockObject(WHITE_BRUSH));
     }
 
@@ -2091,10 +2154,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         wchar_t* stage = (wchar_t*)lParam;
         if (stage) {
             if (g_operationStatus) {
-                wchar_t display[320];
-                StringCchPrintfW(display, ARRAYSIZE(display), L"RUNNING  |  %ls", stage);
-                SetWindowTextW(g_operationStatus, display);
+                SetWindowTextW(g_operationStatus, L"RUNNING");
                 InvalidateRect(g_operationStatus, NULL, TRUE);
+            }
+            if (g_operationCommand) {
+                SetWindowTextW(g_operationCommand, stage);
+                InvalidateRect(g_operationCommand, NULL, TRUE);
             }
             HeapFree(GetProcessHeap(), 0, stage);
         }
@@ -2130,14 +2195,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         SetBusy(FALSE);
         if (wParam == 2) {
             SetWindowTextW(g_status, L"Stopped safely after the current command - review the log");
-            if (g_operationStatus) SetWindowTextW(g_operationStatus, L"STOPPED  |  Remaining steps were skipped");
+            if (g_operationStatus) SetWindowTextW(g_operationStatus, L"STOPPED");
+            if (g_operationCommand) SetWindowTextW(g_operationCommand, L"Remaining steps were skipped");
         }
         else {
             SetWindowTextW(g_status, wParam ? L"Completed successfully - review the log" : L"Completed with errors - review the log");
             if (g_operationStatus) SetWindowTextW(g_operationStatus,
-                wParam ? L"COMPLETED  |  Operation successful" : L"COMPLETED WITH ERRORS  |  Review View Log");
+                wParam ? L"COMPLETED" : L"COMPLETED WITH ERRORS");
+            if (g_operationCommand) SetWindowTextW(g_operationCommand,
+                wParam ? L"Operation successful" : L"Review View Log");
         }
         InvalidateRect(g_operationStatus, NULL, TRUE);
+        if (wParam != 2) {
+            LONG stopReason = InterlockedCompareExchange(&g_stopReason, STOP_REASON_NONE, STOP_REASON_NONE);
+            if (stopReason == STOP_REASON_DISM_NOT_VERIFIED) {
+                MessageBoxW(hwnd,
+                    L"DISM RestoreHealth could not be verified as successful. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
+                    L"DISM repair not verified", MB_OK | MB_ICONWARNING);
+            }
+            else if (stopReason == STOP_REASON_SFC_NOT_VERIFIED) {
+                MessageBoxW(hwnd,
+                    L"SFC /scannow did not produce a verified clean or successfully repaired result. The operation has been stopped.\n\nReview the SFC output and CBS.log. If SFC reports that some files could not be repaired, investigate those entries before repeating the repair.",
+                    L"SFC result not verified", MB_OK | MB_ICONWARNING);
+            }
+        }
         return 0;
 
     case WM_GETMINMAXINFO: {
