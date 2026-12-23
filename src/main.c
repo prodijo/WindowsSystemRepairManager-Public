@@ -153,6 +153,8 @@ static BOOL IsProgressLine(const wchar_t* line, wchar_t* value, size_t valueCoun
 }
 
 static BOOL g_progressHasValue = FALSE;
+/* TRUE only while RunCommand is collecting output from DISM. */
+static BOOL g_currentCommandIsDism = FALSE;
 
 /* Switch the common-controls progress bar between marquee and percentage modes. */
 static void SetProgressMarqueeMode(BOOL marquee)
@@ -527,7 +529,40 @@ static DWORD FindDismErrorCodeInLine(const BYTE* line, DWORD length)
     return 0;
 }
 
-static DWORD ReadDismLogErrorCode(BOOL* trustworthy)
+/* Detect the RestoreHealth success sentence in one DISM log line.
+   DISM logs may be written as single-byte text or UTF-16LE. */
+static BOOL LineContainsDismRestoreSuccess(const BYTE* line, DWORD length)
+{
+    static const char phrase[] = "the restore operation completed successfully";
+    DWORD i, j;
+    const DWORD phraseLength = (DWORD)(sizeof(phrase) - 1);
+
+    if (!line || length < phraseLength) return FALSE;
+
+    for (i = 0; i + phraseLength <= length; ++i) {
+        for (j = 0; j < phraseLength; ++j) {
+            BYTE ch = line[i + j];
+            if (ch >= 'A' && ch <= 'Z') ch = (BYTE)(ch - 'A' + 'a');
+            if (ch != (BYTE)phrase[j]) break;
+        }
+        if (j == phraseLength) return TRUE;
+    }
+
+    if (length >= phraseLength * 2) {
+        for (i = 0; i + phraseLength * 2 <= length; ++i) {
+            for (j = 0; j < phraseLength; ++j) {
+                BYTE ch = line[i + j * 2];
+                if (line[i + j * 2 + 1] != 0) break;
+                if (ch >= 'A' && ch <= 'Z') ch = (BYTE)(ch - 'A' + 'a');
+                if (ch != (BYTE)phrase[j]) break;
+            }
+            if (j == phraseLength) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static DWORD ReadDismLogErrorCode(BOOL* trustworthy, BOOL* restoreSuccessFound)
 {
     HANDLE file = INVALID_HANDLE_VALUE;
     LARGE_INTEGER size;
@@ -538,6 +573,7 @@ static DWORD ReadDismLogErrorCode(BOOL* trustworthy)
     DWORD found = 0;
     BOOL complete = FALSE;
     if (trustworthy) *trustworthy = FALSE;
+    if (restoreSuccessFound) *restoreSuccessFound = FALSE;
     chunk = (BYTE*)HeapAlloc(GetProcessHeap(), 0, 32768);
     line = (BYTE*)HeapAlloc(GetProcessHeap(), 0, 8192);
     if (!chunk || !line) goto cleanup;
@@ -590,6 +626,8 @@ static DWORD ReadDismLogErrorCode(BOOL* trustworthy)
                 if (lineLength) {
                     DWORD code = FindDismErrorCodeInLine(line, lineLength);
                     if (code) found = code;
+                    if (restoreSuccessFound && LineContainsDismRestoreSuccess(line, lineLength))
+                        *restoreSuccessFound = TRUE;
                     lineLength = 0;
                 }
             }
@@ -654,11 +692,24 @@ static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
 
     if (isDism) {
         BOOL dismLogTrustworthy = FALSE;
-        g_dismLogErrorCode = g_concurrentServicingDetected ? 0 : ReadDismLogErrorCode(&dismLogTrustworthy);
-        if (g_concurrentServicingDetected)
+        BOOL restoreSuccessInLog = FALSE;
+        BOOL isRestoreHealth = label && wcsstr(label, L"RestoreHealth") != NULL;
+
+        if (g_concurrentServicingDetected) {
             LogText(L"NOTE: Another Windows servicing client was detected. Shared DISM/CBS log evidence was not used for automatic attribution.");
+        }
+        else {
+            g_dismLogErrorCode = ReadDismLogErrorCode(&dismLogTrustworthy, &restoreSuccessInLog);
+        }
+
         if (g_dismLogRotationDetected)
-            LogText(L"NOTE: DISM log rotation was detected. The archived log was verified, but log-based error attribution was withheld to avoid using ambiguous records.");
+            LogText(L"NOTE: DISM log rotation was detected. Log-based attribution was withheld because the current-run log segment could not be verified.");
+
+        if (dismLogTrustworthy)
+            LogText(restoreSuccessInLog
+                ? L"DISM log read completed; RestoreHealth success marker found in the current-run log segment."
+                : L"DISM log read completed; no RestoreHealth success marker was found in the current-run log segment.");
+
         if (g_dismLogErrorCode && dismLogTrustworthy) {
             wchar_t diagnosticLine[128];
             StringCchPrintfW(diagnosticLine, _countof(diagnosticLine),
@@ -666,14 +717,23 @@ static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
             LogText(diagnosticLine);
             LogText(DescribeDismErrorCode(g_dismLogErrorCode));
         }
+
         if (exitCode != 0) {
             if (g_dismLogErrorCode && dismLogTrustworthy) d = DIAG_DISM_FAILED;
             else if (d != DIAG_SOURCE_MISSING) d = DIAG_OTHER_ERROR;
         }
         else if (g_dismLogErrorCode && dismLogTrustworthy) {
-            /* A current-run DISM error record conflicts with a successful process exit.
-               Do not report a clean/repair-success result from conflicting evidence. */
+            /* A current-run DISM error record conflicts with a successful process exit. */
             d = DIAG_INCONCLUSIVE;
+        }
+        else if (isRestoreHealth) {
+            /* RestoreHealth is verified only when process, command output, and
+               the attributable current-run DISM log all independently confirm success. */
+            if (d != DIAG_DISM_REPAIR_SUCCESS || !dismLogTrustworthy ||
+                !restoreSuccessInLog || g_concurrentServicingDetected ||
+                g_dismLogRotationDetected) {
+                d = DIAG_INCONCLUSIVE;
+            }
         }
         else if (d == DIAG_NONE || d == DIAG_OTHER_ERROR) {
             d = DIAG_INCONCLUSIVE;
@@ -820,9 +880,18 @@ static void FlushCommandOutputLine(const wchar_t* line, wchar_t* lastProgressVal
         StringCchCopyW(lastProgressValue, valueCount, currentProgress);
         numericProgress = _wtof(currentProgress);
         percentage = (int)(numericProgress + 0.5);
-        if (percentage >= 0 && percentage <= 100 && g_hwnd)
-            PostMessageW(g_hwnd, WM_APP_PROGRESS, (WPARAM)percentage, 0);
-        LogMainProgressText(p);
+        if (numericProgress >= 0.0 && numericProgress <= 100.0 && g_hwnd) {
+            /* Preserve tenths only for DISM. SFC keeps its existing integer path. */
+            WPARAM progressValue = g_currentCommandIsDism
+                ? (WPARAM)((numericProgress * 10.0) + 0.5)
+                : (WPARAM)percentage;
+            PostMessageW(g_hwnd, WM_APP_PROGRESS, progressValue,
+                g_currentCommandIsDism ? 1 : 0);
+        }
+        /* DISM's continuously changing percentage lines are redundant in the log;
+           retain the existing SFC progress logging unchanged. */
+        if (!g_currentCommandIsDism)
+            LogMainProgressText(p);
         return;
     }
 
@@ -981,6 +1050,7 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
     ZeroMemory(&si, sizeof(si));
     ZeroMemory(&pi, sizeof(pi));
     InterlockedExchange(&g_detectedDiagnostic, DIAG_NONE);
+    g_currentCommandIsDism = (exe && wcsstr(exe, L"dism.exe") != NULL);
     g_dismLogRotationDetected = FALSE;
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_PROGRESS_RESET, 0, 0);
 
@@ -1150,7 +1220,7 @@ static BOOL RunDism(const wchar_t* args, const wchar_t* label)
                 LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again.");
                 return FALSE;
             }
-            LogText(L"RESTOREHEALTH VERIFIED: DISM returned exit code 0 and its output reported successful restoration. No conflicting DISM log error was detected where log attribution was available.");
+            LogText(L"RESTOREHEALTH VERIFIED: process exit code is 0, command output confirms successful restoration, and the attributable current-run DISM log contains the success marker with no conflicting HRESULT.");
         }
         return commandSucceeded;
     }
@@ -2141,11 +2211,36 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
                 SendMessageW(g_progress, PBM_SETRANGE32, 0, 100);
                 g_progressHasValue = TRUE;
             }
-            SendMessageW(g_progress, PBM_SETPOS, (WPARAM)wParam, 0);
-            if (g_status) {
-                wchar_t progressStatus[96];
-                StringCchPrintfW(progressStatus, 96, L"Operation progress: %u%% complete", (unsigned)wParam);
-                SetWindowTextW(g_status, progressStatus);
+            {
+                BOOL isDismProgress = (lParam != 0);
+                unsigned rawProgress = (unsigned)wParam;
+                unsigned wholeProgress = isDismProgress
+                    ? (rawProgress + 5U) / 10U : rawProgress;
+                SendMessageW(g_progress, PBM_SETPOS, (WPARAM)wholeProgress, 0);
+                /* Keep STOP REQUESTED visible while the active command finishes.
+                   DISM tenths are shown only when its output supplied a decimal. */
+                if (g_status) {
+                    wchar_t progressStatus[160];
+                    if (IsCancellationRequested()) {
+                        if (isDismProgress && (rawProgress % 10U) != 0)
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Stop requested - current command: %u.%u%% complete",
+                                rawProgress / 10U, rawProgress % 10U);
+                        else
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Stop requested - current command: %u%% complete", wholeProgress);
+                    }
+                    else {
+                        if (isDismProgress && (rawProgress % 10U) != 0)
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Operation progress: %u.%u%% complete",
+                                rawProgress / 10U, rawProgress % 10U);
+                        else
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Operation progress: %u%% complete", wholeProgress);
+                    }
+                    SetWindowTextW(g_status, progressStatus);
+                }
             }
         }
         return 0;
@@ -2336,11 +2431,11 @@ int WINAPI wWinMain(
         if (!ShellExecuteExW(&sei)) {
             launchError = GetLastError();
             if (launchError != ERROR_CANCELLED) {
-                wchar_t message[256];
-                StringCchPrintfW(message, ARRAYSIZE(message),
+                wchar_t errorMessage[256];
+                StringCchPrintfW(errorMessage, ARRAYSIZE(errorMessage),
                     L"Windows could not restart the application with administrator privileges. Error: %lu",
                     launchError);
-                MessageBoxW(NULL, message, L"Administrator privileges required",
+                MessageBoxW(NULL, errorMessage, L"Administrator privileges required",
                     MB_OK | MB_ICONERROR);
             }
         }
