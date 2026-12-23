@@ -1917,7 +1917,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             g_buttons[i] = CreateControl(hwnd, L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, g_operations[i].id);
 
         g_hint = CreateControl(hwnd, L"STATIC",
-            L"Before starting: save your work and keep the PC connected to power. RestoreHealth can take a long time.",
+            L"Before starting: save work and connect power. DISM can take 30-60+ minutes and may pause. Light use is OK. Do not restart or close the app.",
             SS_LEFT | SS_NOPREFIX, 0);
 
         g_log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
