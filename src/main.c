@@ -59,6 +59,8 @@ static volatile LONG g_cancelRequested = 0;
 #define STOP_REASON_NONE 0
 #define STOP_REASON_DISM_NOT_VERIFIED 1
 #define STOP_REASON_SFC_NOT_VERIFIED 2
+#define STOP_REASON_SCANHEALTH_CORRUPTION 3
+#define STOP_REASON_SCANHEALTH_INCONCLUSIVE 4
 static volatile LONG g_stopReason = STOP_REASON_NONE;
 
 static BOOL IsCancellationRequested(void);
@@ -694,7 +696,8 @@ static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
     if (isDism) {
         BOOL dismLogTrustworthy = FALSE;
         BOOL restoreSuccessInLog = FALSE;
-        BOOL isRestoreHealth = label && wcsstr(label, L"RestoreHealth") != NULL;
+        BOOL isRestoreHealth = label && wcsstr(label, L"RestoreHealth") != NULL &&
+            wcsstr(label, L"ScanHealth") == NULL;
 
         if (g_concurrentServicingDetected) {
             LogText(L"NOTE: Another Windows servicing client was detected. Shared DISM/CBS log evidence was not used for automatic attribution.");
@@ -706,10 +709,16 @@ static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
         if (g_dismLogRotationDetected)
             LogText(L"NOTE: DISM log rotation was detected. Log-based attribution was withheld because the current-run log segment could not be verified.");
 
-        if (dismLogTrustworthy)
-            LogText(restoreSuccessInLog
-                ? L"DISM log read completed; RestoreHealth success marker found in the current-run log segment."
-                : L"DISM log read completed; no RestoreHealth success marker was found in the current-run log segment.");
+        if (dismLogTrustworthy) {
+            if (isRestoreHealth) {
+                LogText(restoreSuccessInLog
+                    ? L"DISM log read completed; RestoreHealth success marker found in the current-run log segment."
+                    : L"DISM log read completed; no RestoreHealth success marker was found. Command output remains the primary success evidence.");
+            }
+            else {
+                LogText(L"DISM log read completed for this operation; RestoreHealth-specific markers are not applicable.");
+            }
+        }
 
         if (g_dismLogErrorCode && dismLogTrustworthy) {
             wchar_t diagnosticLine[128];
@@ -728,13 +737,13 @@ static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
             d = DIAG_INCONCLUSIVE;
         }
         else if (isRestoreHealth) {
-            /* RestoreHealth is verified only when process, command output, and
-               the attributable current-run DISM log all independently confirm success. */
-            if (d != DIAG_DISM_REPAIR_SUCCESS || !dismLogTrustworthy ||
-                !restoreSuccessInLog || g_concurrentServicingDetected ||
-                g_dismLogRotationDetected) {
+            /* The process exit code and explicit RestoreHealth success sentence are
+               the primary result evidence. DISM log attribution is supplementary:
+               a missing, rotated, or concurrently modified log must not turn a
+               successful command into an inconclusive result by itself. A detected
+               command error or attributable HRESULT is still handled above. */
+            if (d != DIAG_DISM_REPAIR_SUCCESS)
                 d = DIAG_INCONCLUSIVE;
-            }
         }
         else if (d == DIAG_NONE || d == DIAG_OTHER_ERROR) {
             d = DIAG_INCONCLUSIVE;
@@ -1237,7 +1246,7 @@ static BOOL RunDism(const wchar_t* args, const wchar_t* label)
                 LogText(L"Running an additional DISM ScanHealth to verify the current component-store state before deciding whether SFC can start.");
                 verificationSucceeded = RunDism(
                     L"/Online /Cleanup-Image /ScanHealth",
-                    L"DISM /ScanHealth (RestoreHealth verification)");
+                    L"DISM /ScanHealth (component-store verification)");
 
                 if (verificationSucceeded &&
                     GetLastOperationDiagnostic() == DIAG_DISM_HEALTHY) {
@@ -1253,8 +1262,18 @@ static BOOL RunDism(const wchar_t* args, const wchar_t* label)
                     return TRUE;
                 }
 
-                InterlockedExchange(&g_stopReason, STOP_REASON_DISM_NOT_VERIFIED);
-                LogText(L"RESTOREHEALTH VERIFICATION FAILED: the additional ScanHealth did not confirm a healthy component store.");
+                {
+                    int verificationDiagnostic = GetLastOperationDiagnostic();
+                    if (verificationDiagnostic == DIAG_DISM_REPAIRABLE ||
+                        verificationDiagnostic == DIAG_DISM_NONREPAIRABLE) {
+                        InterlockedExchange(&g_stopReason, STOP_REASON_SCANHEALTH_CORRUPTION);
+                        LogText(L"RESTOREHEALTH VERIFICATION FAILED: ScanHealth detected component-store corruption.");
+                    }
+                    else {
+                        InterlockedExchange(&g_stopReason, STOP_REASON_SCANHEALTH_INCONCLUSIVE);
+                        LogText(L"RESTOREHEALTH VERIFICATION FAILED: ScanHealth could not establish the current component-store state.");
+                    }
+                }
                 LogText(L"The full repair sequence will stop here; SFC will not be started automatically.");
                 LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.");
                 return FALSE;
@@ -2358,8 +2377,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             LONG stopReason = InterlockedCompareExchange(&g_stopReason, STOP_REASON_NONE, STOP_REASON_NONE);
             if (stopReason == STOP_REASON_DISM_NOT_VERIFIED) {
                 MessageBoxW(hwnd,
-                    L"DISM RestoreHealth could not be verified as successful. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
+                    L"DISM RestoreHealth could not be verified as successful, or DISM reported a technical failure. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
                     L"DISM repair not verified", MB_OK | MB_ICONWARNING);
+            }
+            else if (stopReason == STOP_REASON_SCANHEALTH_CORRUPTION) {
+                MessageBoxW(hwnd,
+                    L"The additional DISM ScanHealth verification detected component-store corruption. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
+                    L"Component-store corruption detected", MB_OK | MB_ICONWARNING);
+            }
+            else if (stopReason == STOP_REASON_SCANHEALTH_INCONCLUSIVE) {
+                MessageBoxW(hwnd,
+                    L"The additional DISM ScanHealth verification could not establish whether the component store is healthy. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
+                    L"Component-store status not verified", MB_OK | MB_ICONWARNING);
             }
             else if (stopReason == STOP_REASON_SFC_NOT_VERIFIED) {
                 MessageBoxW(hwnd,
