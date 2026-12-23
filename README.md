@@ -4,7 +4,7 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 
 ![Windows System Repair Manager](images/windows-system-repair-manager2.png)
 
-**Version:** 1.0.8.0  
+**Version:** 1.0.9.0  
 **Platform:** Windows 10 / Windows 11 (x64)
 
 ## Included operations
@@ -15,13 +15,39 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 - SFC `/scannow`
 - Full sequence: CheckHealth, ScanHealth, RestoreHealth, then SFC.
 
-The application requests administrator privileges. Each operation requires confirmation. Output is displayed in the application log.
+The application requires administrator privileges. Administrator elevation is verified before repair operations are executed. DISM and SFC child processes inherit the elevated security context.
+
+Each operation requires confirmation. Output is displayed in the application log.
 
 **View log** opens a separate, resizable log window. **Save log** exports the log as a UTF-16 text file.
 
+## Administrator privilege handling
+
+Version 1.0.9.0 improves administrator privilege handling:
+
+- Verifies that the application is running with an elevated process token.
+- Checks administrator privileges before executing repair operations.
+- Ensures DISM and SFC child processes inherit the elevated security context.
+- Provides privilege status information in the application log.
+- Prevents repair operations from being started without the required administrative privileges.
+
+## Responsive user interface
+
+Version 1.0.9.0 introduces improvements to window sizing and display compatibility:
+
+- Adjusts the initial window size to the available monitor work area.
+- Uses display-aware minimum window dimensions.
+- Improves operation card heights and text visibility.
+- Provides additional space for the introductory maintenance instructions.
+- Preserves existing font sizes for readability.
+- Uses a compact layout when available display space is limited.
+- Displays a warning when the available screen area is below the minimum usable dimensions.
+
+The interface is designed to accommodate common Windows display resolutions while retaining readable controls and operation descriptions.
+
 ## Diagnostics and error reporting
 
-Version 1.0.8.0 includes improvements to diagnostic information and error reporting:
+Version 1.0.8.0 introduced improvements to diagnostic information and error reporting:
 
 - DISM output is requested in English to make error detection more consistent.
 - DISM error reporting extracts HRESULT error codes from operation output and log information.
@@ -64,13 +90,13 @@ The application provides diagnostic information but does not guarantee that ever
 
 ## Development status
 
-Version 1.0.8.0 is a development build. The Release x64 build has completed successfully in Visual Studio 2026. Further runtime testing may still be required in different Windows environments.
+Version 1.0.9.0 is a development build. The Release x64 build has completed successfully in Visual Studio 2026. Runtime testing across different Windows display configurations and administrator privilege scenarios may still be required.
 
 ## Application information
 
 - Application: Windows System Repair Manager
-- File version: 1.0.8.0
-- Product version: 1.0.8.0
+- File version: 1.0.9.0
+- Product version: 1.0.9.0
 - Architecture: x64
 - Language: C / Win32 API
 
