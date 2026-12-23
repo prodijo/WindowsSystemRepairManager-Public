@@ -88,7 +88,7 @@ static const OPERATION_INFO g_operations[5] = {
     { ID_SCAN,    L"DISM  |  ScanHealth",    L"Performs a more detailed scan of the Windows component store." },
     { ID_RESTORE, L"DISM  |  RestoreHealth", L"Attempts to repair the component store using Windows repair sources." },
     { ID_SFC,     L"SFC  |  ScanNow",        L"Scans protected Windows system files and repairs integrity violations." },
-    { ID_FULL,    L"Run full repair sequence", L"CheckHealth, ScanHealth, RestoreHealth, then SFC /scannow." }
+    { ID_FULL,    L"Run full repair sequence", L"CheckHealth, ScanHealth, RestoreHealth, verification if needed, then SFC /scannow." }
 };
 
 /* Log destinations: 0 = main log and View Log, 1 = main log only. */
@@ -186,6 +186,7 @@ static void SetProgressMarqueeMode(BOOL marquee)
 #define DIAG_OTHER_ERROR 10
 #define DIAG_DISM_FAILED 11
 #define DIAG_INCONCLUSIVE 12
+#define DIAG_RESTORE_UNVERIFIED_HEALTHY 13
 static volatile LONG g_detectedDiagnostic = DIAG_NONE;
 #define MAX_OPERATION_DIAGNOSTICS 8
 typedef struct {
@@ -808,6 +809,7 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
     BOOL hasRepair = FALSE;
     BOOL hasDetectedIssue = FALSE;
     BOOL hasUnknown = FALSE;
+    BOOL hasVerificationNote = FALSE;
 
     LogText(L"");
     LogText(L"============================================================");
@@ -826,6 +828,10 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
         else if (d == DIAG_DISM_NONREPAIRABLE) { result = L"Component store corruption could not be repaired"; hasFailure = TRUE; }
         else if (d == DIAG_DISM_REPAIR_SUCCESS || d == DIAG_SFC_REPAIRED) { result = L"Corruption detected and repaired"; hasRepair = TRUE; }
         else if (d == DIAG_SFC_PARTIAL) { result = L"Some corrupted system files could not be repaired"; hasFailure = TRUE; }
+        else if (d == DIAG_RESTORE_UNVERIFIED_HEALTHY) {
+            result = L"RestoreHealth unverified; follow-up ScanHealth found no corruption";
+            hasVerificationNote = TRUE;
+        }
         else if (d == DIAG_SFC_FAILED || d == DIAG_DISM_FAILED || d == DIAG_SOURCE_MISSING || d == DIAG_OTHER_ERROR) {
             result = L"Operation failed; review the diagnostic log"; hasFailure = TRUE;
         }
@@ -850,6 +856,10 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
     else if (hasUnknown) {
         LogText(L"OVERALL RESULT: INCONCLUSIVE");
         LogText(L"Available command output and current-run log data did not establish a reliable result.");
+    }
+    else if (hasVerificationNote) {
+        LogText(L"OVERALL RESULT: COMPLETED WITH VERIFICATION NOTE");
+        LogText(L"Follow-up ScanHealth confirmed a healthy component store, but RestoreHealth's own success could not be independently verified.");
     }
     else if (hasRepair) {
         LogText(L"OVERALL RESULT: REPAIR COMPLETED");
@@ -1208,19 +1218,62 @@ static BOOL RunDism(const wchar_t* args, const wchar_t* label)
         BOOL isRestoreHealth = wcsstr(args, L"/RestoreHealth") != NULL;
         if (isRestoreHealth) {
             int diagnostic = GetLastOperationDiagnostic();
-            if (!commandSucceeded || diagnostic != DIAG_DISM_REPAIR_SUCCESS) {
+            BOOL definitiveFailure = !commandSucceeded ||
+                diagnostic == DIAG_SOURCE_MISSING ||
+                diagnostic == DIAG_DISM_FAILED ||
+                diagnostic == DIAG_OTHER_ERROR ||
+                (g_dismLogErrorCode != 0);
+
+            if (commandSucceeded && diagnostic == DIAG_DISM_REPAIR_SUCCESS) {
+                LogText(L"RESTOREHEALTH VERIFIED: process exit code is 0, command output confirms successful restoration, and the attributable current-run DISM log contains the success marker with no conflicting HRESULT.");
+                return TRUE;
+            }
+
+            /* A clean verification scan may resolve missing success evidence, but it
+               must never override an explicit command failure or a recorded HRESULT. */
+            if (commandSucceeded && diagnostic == DIAG_INCONCLUSIVE && !definitiveFailure) {
+                BOOL verificationSucceeded;
+                LogText(L"RESTOREHEALTH RESULT INCONCLUSIVE: the command did not produce all required success evidence.");
+                LogText(L"Running an additional DISM ScanHealth to verify the current component-store state before deciding whether SFC can start.");
+                verificationSucceeded = RunDism(
+                    L"/Online /Cleanup-Image /ScanHealth",
+                    L"DISM /ScanHealth (RestoreHealth verification)");
+
+                if (verificationSucceeded &&
+                    GetLastOperationDiagnostic() == DIAG_DISM_HEALTHY) {
+                    /* Preserve the distinction: RestoreHealth was not verified, but
+                       the follow-up scan independently established a healthy store. */
+                    if (g_operationDiagnosticCount >= 2 &&
+                        wcsstr(g_operationDiagnostics[g_operationDiagnosticCount - 2].label, L"RestoreHealth")) {
+                        g_operationDiagnostics[g_operationDiagnosticCount - 2].diagnostic =
+                            DIAG_RESTORE_UNVERIFIED_HEALTHY;
+                    }
+                    LogText(L"RESTOREHEALTH FOLLOW-UP VERIFIED: the additional ScanHealth found no component store corruption.");
+                    LogText(L"RestoreHealth itself remains unverified, but the current component-store state is healthy. The full repair sequence will continue to SFC.");
+                    return TRUE;
+                }
+
                 InterlockedExchange(&g_stopReason, STOP_REASON_DISM_NOT_VERIFIED);
-                LogText(L"RESTOREHEALTH NOT VERIFIED: the process did not produce all required success evidence.");
-                if (diagnostic == DIAG_INCONCLUSIVE || diagnostic == DIAG_NONE) {
-                    LogText(L"The DISM result is inconclusive. The full repair sequence will stop here; SFC will not be started automatically.");
-                }
-                else {
-                    LogText(L"DISM did not report a verified successful RestoreHealth result. The full repair sequence will stop here; SFC will not be started automatically.");
-                }
-                LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again.");
+                LogText(L"RESTOREHEALTH VERIFICATION FAILED: the additional ScanHealth did not confirm a healthy component store.");
+                LogText(L"The full repair sequence will stop here; SFC will not be started automatically.");
+                LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.");
                 return FALSE;
             }
-            LogText(L"RESTOREHEALTH VERIFIED: process exit code is 0, command output confirms successful restoration, and the attributable current-run DISM log contains the success marker with no conflicting HRESULT.");
+
+            InterlockedExchange(&g_stopReason, STOP_REASON_DISM_NOT_VERIFIED);
+            LogText(L"RESTOREHEALTH NOT VERIFIED: the process failed or the available evidence indicates a technical error.");
+            if (diagnostic == DIAG_SOURCE_MISSING || g_dismLogErrorCode == 0x800F081F ||
+                g_dismLogErrorCode == 0x800F0906 || g_dismLogErrorCode == 0x800F0954) {
+                LogText(L"The repair source could not be used. A clean ScanHealth result will not override this RestoreHealth failure.");
+            }
+            else if (diagnostic == DIAG_INCONCLUSIVE || diagnostic == DIAG_NONE) {
+                LogText(L"The RestoreHealth result could not be verified and the follow-up verification scan was not eligible to run or did not complete.");
+            }
+            else {
+                LogText(L"DISM reported a failure. The full repair sequence will stop here; SFC will not be started automatically.");
+            }
+            LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.");
+            return FALSE;
         }
         return commandSucceeded;
     }
