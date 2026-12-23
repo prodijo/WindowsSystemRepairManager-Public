@@ -24,7 +24,7 @@
 #define ID_SAVE        1007
 #define ID_CANCEL      1008
 #define ID_VIEW        1009
-#define APP_VERSION    L"1.0.8"
+#define APP_VERSION    L"1.0.9"
 #define ID_LOG         2001
 #define ID_STATUS      2002
 #define ID_PROGRESS    2003
@@ -1490,7 +1490,7 @@ static void LayoutControls(HWND hwnd)
 {
     RECT rc;
     int width, height, margin, leftW, gap, rightX, rightW;
-    int bodyY = 142, buttonY, buttonH = 74, buttonGap = 8;
+    int bodyY, buttonY, buttonH, buttonGap, hintH;
     int i, hintY, logTop, logBottom, actionY, footerY;
     int rowGap = 8, clearW = 82, viewW = 82, saveW = 100, cancelW = 200;
     HDWP defer;
@@ -1501,31 +1501,73 @@ static void LayoutControls(HWND hwnd)
     height = rc.bottom - rc.top;
     if (width <= 0 || height <= 0) return;
 
-    margin = (width >= 1200) ? 28 : 22;
-    leftW = width * 35 / 100;
-    if (leftW < 300) leftW = 300;
-    if (leftW > 390) leftW = 390;
-    gap = (width < 1120) ? 16 : 22;
-    rightX = margin + leftW + gap;
-    rightW = width - rightX - margin;
-    if (rightW < 260) rightW = 260;
-
-    /* Keep the action row inside the log column at the minimum window size. */
-    if (rightW < clearW + viewW + saveW + cancelW + rowGap * 3) {
-        clearW = 74;
-        viewW = 74;
-        saveW = 92;
-        cancelW = 176;
-        rowGap = 6;
+    /*
+     * Responsive layout:
+     * - Preserve the full two-column layout on normal displays.
+     * - Compress operation cards on shorter displays instead of forcing
+     *   an unnecessarily tall minimum window.
+     * - Keep all command buttons and the footer inside the client area.
+     */
+    if (height < 600) {
+        /* Emergency compact mode for exceptionally short work areas. */
+        bodyY = 116;
+        buttonH = 54;
+        buttonGap = 4;
+        hintH = 56;
+    }
+    else if (height < 680) {
+        /* Compact mode for 720p-class displays after reserving the taskbar. */
+        bodyY = 120;
+        buttonH = 64;
+        buttonGap = 5;
+        hintH = 60;
+    }
+    else if (height < 780) {
+        /* Standard layout: allow descriptions to use two readable lines. */
+        bodyY = 132;
+        buttonH = 72;
+        buttonGap = 6;
+        hintH = 64;
+    }
+    else {
+        bodyY = 142;
+        buttonH = 78;
+        buttonGap = 8;
+        hintH = 66;
     }
 
-    buttonY = bodyY + 60;
+    margin = (width >= 1200) ? 28 : (width >= 960 ? 20 : 14);
+    leftW = width * 35 / 100;
+    if (leftW < 250) leftW = 250;
+    if (leftW > 390) leftW = 390;
+    gap = (width < 1000) ? 12 : ((width < 1120) ? 16 : 22);
+
+    /* Ensure the two-column layout remains valid on narrow work areas. */
+    if (margin * 2 + leftW + gap + 420 > width) {
+        leftW = width - margin * 2 - gap - 420;
+        if (leftW < 220) leftW = 220;
+    }
+    rightX = margin + leftW + gap;
+    rightW = width - rightX - margin;
+    if (rightW < 220) rightW = 220;
+
+    /* Keep all four action buttons visible in the log column. */
+    if (rightW < clearW + viewW + saveW + cancelW + rowGap * 3) {
+        clearW = 70;
+        viewW = 70;
+        saveW = 86;
+        cancelW = 158;
+        rowGap = 5;
+    }
+
+    buttonY = bodyY + ((height < 600) ? 56 : 60);
     hintY = buttonY + 5 * (buttonH + buttonGap) + 2;
     logTop = bodyY + 40;
     actionY = height - 72;
-    footerY = height - 27;
+    /* Keep the footer below the hint text rather than overlapping its last line. */
+    footerY = height - 23;
     logBottom = actionY - 94;
-    if (logBottom < logTop + 150) logBottom = logTop + 150;
+    if (logBottom < logTop + 90) logBottom = logTop + 90;
 
     defer = BeginDeferWindowPos(19);
     if (defer) {
@@ -1537,7 +1579,7 @@ static void LayoutControls(HWND hwnd)
         DEFER_MOVE(g_operationStatus, margin + 1, bodyY + 31, leftW - 2, 24);
         for (i = 0; i < 5; ++i)
             DEFER_MOVE(g_buttons[i], margin, buttonY + i * (buttonH + buttonGap), leftW, buttonH);
-        DEFER_MOVE(g_hint, margin, hintY, leftW, 62);
+        DEFER_MOVE(g_hint, margin, hintY, leftW, hintH);
         DEFER_MOVE(g_log, rightX, logTop, rightW, logBottom - logTop);
         DEFER_MOVE(g_progress, rightX, logBottom + 10, rightW, 8);
         DEFER_MOVE(g_statusDot, rightX, logBottom + 31, 12, 12);
@@ -1548,9 +1590,7 @@ static void LayoutControls(HWND hwnd)
         DEFER_MOVE(g_cancelButton, rightX + rightW - cancelW, actionY, cancelW, 34);
         DEFER_MOVE(g_footer, margin, footerY, width - margin * 2, 20);
 #undef DEFER_MOVE
-        if (defer) {
-            EndDeferWindowPos(defer);
-        }
+        if (defer) EndDeferWindowPos(defer);
     }
     if (!defer) {
 #define MOVE_IF_VALID(control, x, y, w, hgt) do { \
@@ -1565,7 +1605,7 @@ static void LayoutControls(HWND hwnd)
         MOVE_IF_VALID(g_operationStatus, margin + 1, bodyY + 31, leftW - 2, 24);
         for (i = 0; i < 5; ++i)
             MOVE_IF_VALID(g_buttons[i], margin, buttonY + i * (buttonH + buttonGap), leftW, buttonH);
-        MOVE_IF_VALID(g_hint, margin, hintY, leftW, 62);
+        MOVE_IF_VALID(g_hint, margin, hintY, leftW, hintH);
         MOVE_IF_VALID(g_log, rightX, logTop, rightW, logBottom - logTop);
         MOVE_IF_VALID(g_progress, rightX, logBottom + 10, rightW, 8);
         MOVE_IF_VALID(g_statusDot, rightX, logBottom + 31, 12, 12);
@@ -1578,9 +1618,6 @@ static void LayoutControls(HWND hwnd)
 #undef MOVE_IF_VALID
     }
 
-    /* Repaint the parent background as well as all child controls after a resize.
-       The header uses transparent STATIC controls, so suppressing background
-       erasure here can leave stale white control rectangles after restore. */
     RedrawWindow(hwnd, NULL, NULL,
         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
@@ -1881,7 +1918,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
         g_hint = CreateControl(hwnd, L"STATIC",
             L"Before starting: save your work and keep the PC connected to power. RestoreHealth can take a long time.",
-            SS_LEFT, 0);
+            SS_LEFT | SS_NOPREFIX, 0);
 
         g_log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY |
@@ -1923,7 +1960,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         g_headerBrush = CreateSolidBrush(COLOR_HEADER);
 
         LogText(L"Windows System Repair Manager " APP_VERSION);
-        LogText(L"Administrator privileges are active.");
+        LogText(L"Administrator privileges are active (elevated process token verified).");
+        LogText(L"DISM and SFC child processes will inherit this elevated token.");
         LogText(L"Select a diagnostic or repair operation.");
         ShowWindow(g_progress, SW_HIDE);
         ShowWindow(g_cancelButton, SW_HIDE);
@@ -2104,8 +2142,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-        mmi->ptMinTrackSize.x = 1020;
-        mmi->ptMinTrackSize.y = 820;
+        MONITORINFO mi;
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        ZeroMemory(&mi, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(monitor, &mi)) {
+            int workW = mi.rcWork.right - mi.rcWork.left;
+            int workH = mi.rcWork.bottom - mi.rcWork.top;
+            /* Preferred minimum keeps all labels readable. On smaller displays,
+               allow the window to use the available work area and switch to compact layout. */
+            mmi->ptMinTrackSize.x = (workW - 24 < 960) ? workW - 24 : 960;
+            mmi->ptMinTrackSize.y = (workH - 24 < 760) ? workH - 24 : 760;
+
+            /* Never enforce a minimum larger than the monitor's available work area.
+               Keep a small positive tracking floor only for exceptionally tiny displays. */
+            if (mmi->ptMinTrackSize.x < 320)
+                mmi->ptMinTrackSize.x = (workW > 344) ? 320 : ((workW > 24) ? workW - 24 : 300);
+            if (mmi->ptMinTrackSize.y < 320)
+                mmi->ptMinTrackSize.y = (workH > 344) ? 320 : ((workH > 24) ? workH - 24 : 300);
+        }
+        else {
+            mmi->ptMinTrackSize.x = 900;
+            mmi->ptMinTrackSize.y = 620;
+        }
         return 0;
     }
 
@@ -2178,8 +2237,35 @@ int WINAPI wWinMain(
 
     if (!IsAdmin()) {
         wchar_t executable[MAX_PATH];
-        GetModuleFileNameW(NULL, executable, MAX_PATH);
-        ShellExecuteW(NULL, L"runas", executable, NULL, NULL, SW_SHOWNORMAL);
+        SHELLEXECUTEINFOW sei;
+        DWORD launchError;
+        executable[0] = L'\0';
+        if (!GetModuleFileNameW(NULL, executable, ARRAYSIZE(executable))) {
+            MessageBoxW(NULL,
+                L"Windows System Repair Manager could not determine its executable path.",
+                L"Administrator privileges required", MB_OK | MB_ICONERROR);
+            return 1;
+        }
+        ZeroMemory(&sei, sizeof(sei));
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = L"runas";
+        sei.lpFile = executable;
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei)) {
+            launchError = GetLastError();
+            if (launchError != ERROR_CANCELLED) {
+                wchar_t message[256];
+                StringCchPrintfW(message, ARRAYSIZE(message),
+                    L"Windows could not restart the application with administrator privileges. Error: %lu",
+                    launchError);
+                MessageBoxW(NULL, message, L"Administrator privileges required",
+                    MB_OK | MB_ICONERROR);
+            }
+        }
+        else if (sei.hProcess) {
+            CloseHandle(sei.hProcess);
+        }
         return 0;
     }
 
@@ -2191,7 +2277,7 @@ int WINAPI wWinMain(
      */
     SetLastError(ERROR_SUCCESS);
     singleInstanceMutex = CreateMutexW(NULL, FALSE,
-        L"Local\\WindowsSystemRepairManager_1_0_6_SingleInstance");
+        L"Local\\WindowsSystemRepairManager_SingleInstance");
     if (!singleInstanceMutex) {
         MessageBoxW(NULL,
             L"The application could not create its single-instance lock.",
@@ -2229,9 +2315,49 @@ int WINAPI wWinMain(
         return 1;
     }
 
-    window = CreateWindowExW(0, wc.lpszClassName, L"Windows System Repair Manager",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 840,
-        NULL, NULL, instance, NULL);
+    {
+        RECT workArea;
+        int windowW = 1180, windowH = 840;
+        int x, y;
+        BOOL workAreaKnown = SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+        if (workAreaKnown) {
+            int workW = workArea.right - workArea.left;
+            int workH = workArea.bottom - workArea.top;
+            int usableW = workW - 24;
+            int usableH = workH - 24;
+
+            /* Warn only when the display cannot accommodate even the absolute
+               compact layout. Do not warn merely because the preferred size
+               must be reduced to fit a 720p or similarly sized display. */
+            if (usableW < 720 || usableH < 620) {
+                MessageBoxW(NULL,
+                    L"The available display area is smaller than the minimum usable size for Windows System Repair Manager.\n\n"
+                    L"The application will open using the available space, but some controls or text may not fit. "
+                    L"Increase the display resolution, use display scaling of 100%, or make more screen space available.",
+                    L"Limited display space", MB_ICONWARNING | MB_OK);
+            }
+
+            if (windowW > usableW) windowW = usableW;
+            if (windowH > usableH) windowH = usableH;
+
+            /* Prefer a readable minimum when the monitor can provide it. */
+            if (usableW >= 960 && windowW < 960) windowW = 960;
+            if (usableH >= 760 && windowH < 760) windowH = 760;
+
+            if (windowW < 520) windowW = (workW > 80) ? workW - 24 : workW;
+            if (windowH < 420) windowH = (workH > 80) ? workH - 24 : workH;
+
+            x = workArea.left + (workW - windowW) / 2;
+            y = workArea.top + (workH - windowH) / 2;
+        }
+        else {
+            x = CW_USEDEFAULT;
+            y = CW_USEDEFAULT;
+        }
+        window = CreateWindowExW(0, wc.lpszClassName, L"Windows System Repair Manager",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, windowW, windowH,
+            NULL, NULL, instance, NULL);
+    }
     if (!window) {
         return 1;
     }
