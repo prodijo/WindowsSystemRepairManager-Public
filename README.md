@@ -13,7 +13,7 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 - DISM `/Online /Cleanup-Image /ScanHealth`
 - DISM `/Online /Cleanup-Image /RestoreHealth`
 - SFC `/scannow`
-- Full sequence: CheckHealth, ScanHealth, RestoreHealth, then SFC.
+- Full sequence: CheckHealth, ScanHealth, RestoreHealth, and then SFC. An additional ScanHealth verification is performed when the RestoreHealth result is inconclusive.
 
 The application requires administrator privileges. Administrator elevation is verified before repair operations are executed. DISM and SFC child processes inherit the elevated security context.
 
@@ -47,7 +47,7 @@ The interface is designed to accommodate common Windows display resolutions whil
 
 ## Diagnostics and error reporting
 
-Version 1.0.8.0 introduced improvements to diagnostic information and error reporting:
+Version 1.0.9.0 includes improvements to DISM verification and diagnostic reporting:
 
 - DISM output is requested in English to make error detection more consistent.
 - DISM error reporting extracts HRESULT error codes from operation output and log information.
@@ -56,6 +56,19 @@ Version 1.0.8.0 introduced improvements to diagnostic information and error repo
 - SFC transaction analysis checks whether a repair operation completed successfully.
 - Concurrent Windows servicing processes are checked before the repair sequence.
 - Diagnostic results use conservative classifications when the available log information is insufficient to identify a specific problem.
+
+### RestoreHealth verification
+
+The Full Repair sequence includes additional verification when the RestoreHealth result is inconclusive:
+
+- If RestoreHealth succeeds and its result is verified, the sequence continues to SFC.
+- If RestoreHealth is inconclusive without a definitive technical failure, the application automatically runs an additional ScanHealth operation.
+- If the follow-up ScanHealth confirms that no component store corruption is detected, the sequence continues to SFC.
+- The diagnostic summary distinguishes an unverified RestoreHealth result from an independently verified healthy component store.
+- If the follow-up ScanHealth detects corruption or cannot confirm a healthy component store, the repair sequence stops and recommends administrator assistance.
+- Explicit technical failures, including missing repair source errors and recorded HRESULT errors, are not overridden by a successful follow-up ScanHealth result.
+
+This approach allows the application to continue when the component store is independently confirmed healthy, without incorrectly reporting that RestoreHealth itself was successful.
 
 ## Operation control
 
@@ -75,6 +88,7 @@ Version 1.0.8.0 introduced improvements to diagnostic information and error repo
 The project is developed in native C using the Windows API and Microsoft Visual Studio.
 
 Build configuration:
+
 - Configuration: Release
 - Platform: x64
 
@@ -90,7 +104,9 @@ The application provides diagnostic information but does not guarantee that ever
 
 ## Development status
 
-Version 1.0.9.0 is a development build. The Release x64 build has completed successfully in Visual Studio 2026. Runtime testing across different Windows display configurations and administrator privilege scenarios may still be required.
+Version 1.0.9.0 is a development build. The Release x64 build has previously completed successfully in Visual Studio 2026. The latest RestoreHealth verification changes require a new rebuild and runtime testing before they can be considered fully verified.
+
+Runtime testing across different Windows display configurations, administrator privilege scenarios, and DISM repair outcomes may still be required.
 
 ## Application information
 
@@ -108,10 +124,10 @@ Source code and project information are available in this repository.
 
 **Download the latest version:**
 
-Go to [Releases](../../releases/latest) and download
-the ZIP package under **Assets**.
+Go to [Releases](../../releases/latest) and download the ZIP package under **Assets**.
 
 ### Installation
+
 1. Download the ZIP package.
 2. Extract all files to a folder.
 3. Run `WindowsSystemRepairManager.exe` as Administrator.
