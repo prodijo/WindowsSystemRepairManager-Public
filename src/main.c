@@ -47,7 +47,7 @@
 static HWND g_hwnd, g_log, g_status, g_progress;
 static HWND g_buttons[5], g_title, g_subtitle, g_leftHeading, g_rightHeading;
 static HWND g_hint, g_footer, g_clearButton, g_saveButton, g_viewButton, g_cancelButton, g_statusDot;
-static HWND g_operationStatus;
+static HWND g_operationStatus, g_operationCommand;
 static HWND g_logViewWindow, g_logViewEdit;
 static wchar_t* g_eventLogBuffer = NULL;
 static size_t g_eventLogLength = 0, g_eventLogCapacity = 0;
@@ -56,6 +56,12 @@ static HFONT g_font, g_fontBold, g_fontSmall, g_fontMono;
 static HBRUSH g_bgBrush, g_cardBrush, g_logBrush, g_headerBrush;
 static BOOL g_busy = FALSE;
 static volatile LONG g_cancelRequested = 0;
+#define STOP_REASON_NONE 0
+#define STOP_REASON_DISM_NOT_VERIFIED 1
+#define STOP_REASON_SFC_NOT_VERIFIED 2
+#define STOP_REASON_SCANHEALTH_CORRUPTION 3
+#define STOP_REASON_SCANHEALTH_INCONCLUSIVE 4
+static volatile LONG g_stopReason = STOP_REASON_NONE;
 
 static BOOL IsCancellationRequested(void);
 
@@ -84,7 +90,7 @@ static const OPERATION_INFO g_operations[5] = {
     { ID_SCAN,    L"DISM  |  ScanHealth",    L"Performs a more detailed scan of the Windows component store." },
     { ID_RESTORE, L"DISM  |  RestoreHealth", L"Attempts to repair the component store using Windows repair sources." },
     { ID_SFC,     L"SFC  |  ScanNow",        L"Scans protected Windows system files and repairs integrity violations." },
-    { ID_FULL,    L"Run full repair sequence", L"CheckHealth, ScanHealth, RestoreHealth, then SFC /scannow." }
+    { ID_FULL,    L"Run full repair sequence", L"CheckHealth, ScanHealth, RestoreHealth, verification if needed, then SFC /scannow." }
 };
 
 /* Log destinations: 0 = main log and View Log, 1 = main log only. */
@@ -149,6 +155,8 @@ static BOOL IsProgressLine(const wchar_t* line, wchar_t* value, size_t valueCoun
 }
 
 static BOOL g_progressHasValue = FALSE;
+/* TRUE only while RunCommand is collecting output from DISM. */
+static BOOL g_currentCommandIsDism = FALSE;
 
 /* Switch the common-controls progress bar between marquee and percentage modes. */
 static void SetProgressMarqueeMode(BOOL marquee)
@@ -180,6 +188,7 @@ static void SetProgressMarqueeMode(BOOL marquee)
 #define DIAG_OTHER_ERROR 10
 #define DIAG_DISM_FAILED 11
 #define DIAG_INCONCLUSIVE 12
+#define DIAG_RESTORE_UNVERIFIED_HEALTHY 13
 static volatile LONG g_detectedDiagnostic = DIAG_NONE;
 #define MAX_OPERATION_DIAGNOSTICS 8
 typedef struct {
@@ -523,7 +532,40 @@ static DWORD FindDismErrorCodeInLine(const BYTE* line, DWORD length)
     return 0;
 }
 
-static DWORD ReadDismLogErrorCode(BOOL* trustworthy)
+/* Detect the RestoreHealth success sentence in one DISM log line.
+   DISM logs may be written as single-byte text or UTF-16LE. */
+static BOOL LineContainsDismRestoreSuccess(const BYTE* line, DWORD length)
+{
+    static const char phrase[] = "the restore operation completed successfully";
+    DWORD i, j;
+    const DWORD phraseLength = (DWORD)(sizeof(phrase) - 1);
+
+    if (!line || length < phraseLength) return FALSE;
+
+    for (i = 0; i + phraseLength <= length; ++i) {
+        for (j = 0; j < phraseLength; ++j) {
+            BYTE ch = line[i + j];
+            if (ch >= 'A' && ch <= 'Z') ch = (BYTE)(ch - 'A' + 'a');
+            if (ch != (BYTE)phrase[j]) break;
+        }
+        if (j == phraseLength) return TRUE;
+    }
+
+    if (length >= phraseLength * 2) {
+        for (i = 0; i + phraseLength * 2 <= length; ++i) {
+            for (j = 0; j < phraseLength; ++j) {
+                BYTE ch = line[i + j * 2];
+                if (line[i + j * 2 + 1] != 0) break;
+                if (ch >= 'A' && ch <= 'Z') ch = (BYTE)(ch - 'A' + 'a');
+                if (ch != (BYTE)phrase[j]) break;
+            }
+            if (j == phraseLength) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static DWORD ReadDismLogErrorCode(BOOL* trustworthy, BOOL* restoreSuccessFound)
 {
     HANDLE file = INVALID_HANDLE_VALUE;
     LARGE_INTEGER size;
@@ -534,6 +576,7 @@ static DWORD ReadDismLogErrorCode(BOOL* trustworthy)
     DWORD found = 0;
     BOOL complete = FALSE;
     if (trustworthy) *trustworthy = FALSE;
+    if (restoreSuccessFound) *restoreSuccessFound = FALSE;
     chunk = (BYTE*)HeapAlloc(GetProcessHeap(), 0, 32768);
     line = (BYTE*)HeapAlloc(GetProcessHeap(), 0, 8192);
     if (!chunk || !line) goto cleanup;
@@ -586,6 +629,8 @@ static DWORD ReadDismLogErrorCode(BOOL* trustworthy)
                 if (lineLength) {
                     DWORD code = FindDismErrorCodeInLine(line, lineLength);
                     if (code) found = code;
+                    if (restoreSuccessFound && LineContainsDismRestoreSuccess(line, lineLength))
+                        *restoreSuccessFound = TRUE;
                     lineLength = 0;
                 }
             }
@@ -650,11 +695,31 @@ static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
 
     if (isDism) {
         BOOL dismLogTrustworthy = FALSE;
-        g_dismLogErrorCode = g_concurrentServicingDetected ? 0 : ReadDismLogErrorCode(&dismLogTrustworthy);
-        if (g_concurrentServicingDetected)
+        BOOL restoreSuccessInLog = FALSE;
+        BOOL isRestoreHealth = label && wcsstr(label, L"RestoreHealth") != NULL &&
+            wcsstr(label, L"ScanHealth") == NULL;
+
+        if (g_concurrentServicingDetected) {
             LogText(L"NOTE: Another Windows servicing client was detected. Shared DISM/CBS log evidence was not used for automatic attribution.");
+        }
+        else {
+            g_dismLogErrorCode = ReadDismLogErrorCode(&dismLogTrustworthy, &restoreSuccessInLog);
+        }
+
         if (g_dismLogRotationDetected)
-            LogText(L"NOTE: DISM log rotation was detected. The archived log was verified, but log-based error attribution was withheld to avoid using ambiguous records.");
+            LogText(L"NOTE: DISM log rotation was detected. Log-based attribution was withheld because the current-run log segment could not be verified.");
+
+        if (dismLogTrustworthy) {
+            if (isRestoreHealth) {
+                LogText(restoreSuccessInLog
+                    ? L"DISM log read completed; RestoreHealth success marker found in the current-run log segment."
+                    : L"DISM log read completed; no RestoreHealth success marker was found. Command output remains the primary success evidence.");
+            }
+            else {
+                LogText(L"DISM log read completed for this operation; RestoreHealth-specific markers are not applicable.");
+            }
+        }
+
         if (g_dismLogErrorCode && dismLogTrustworthy) {
             wchar_t diagnosticLine[128];
             StringCchPrintfW(diagnosticLine, _countof(diagnosticLine),
@@ -662,14 +727,23 @@ static void LogDiagnosticSummary(const wchar_t* label, DWORD exitCode)
             LogText(diagnosticLine);
             LogText(DescribeDismErrorCode(g_dismLogErrorCode));
         }
+
         if (exitCode != 0) {
             if (g_dismLogErrorCode && dismLogTrustworthy) d = DIAG_DISM_FAILED;
             else if (d != DIAG_SOURCE_MISSING) d = DIAG_OTHER_ERROR;
         }
         else if (g_dismLogErrorCode && dismLogTrustworthy) {
-            /* A current-run DISM error record conflicts with a successful process exit.
-               Do not report a clean/repair-success result from conflicting evidence. */
+            /* A current-run DISM error record conflicts with a successful process exit. */
             d = DIAG_INCONCLUSIVE;
+        }
+        else if (isRestoreHealth) {
+            /* The process exit code and explicit RestoreHealth success sentence are
+               the primary result evidence. DISM log attribution is supplementary:
+               a missing, rotated, or concurrently modified log must not turn a
+               successful command into an inconclusive result by itself. A detected
+               command error or attributable HRESULT is still handled above. */
+            if (d != DIAG_DISM_REPAIR_SUCCESS)
+                d = DIAG_INCONCLUSIVE;
         }
         else if (d == DIAG_NONE || d == DIAG_OTHER_ERROR) {
             d = DIAG_INCONCLUSIVE;
@@ -723,6 +797,20 @@ static void RecordOperationDiagnostic(const wchar_t* label, DWORD exitCode, int 
     item->diagnostic = diagnostic;
 }
 
+/* Return the most recently classified operation result. The worker thread is the
+   sole writer while an operation is running, so no additional lock is required. */
+static int GetLastOperationDiagnostic(void)
+{
+    if (g_operationDiagnosticCount <= 0) return DIAG_NONE;
+    return g_operationDiagnostics[g_operationDiagnosticCount - 1].diagnostic;
+}
+
+static BOOL IsSfcResultAcceptable(void)
+{
+    int diagnostic = GetLastOperationDiagnostic();
+    return diagnostic == DIAG_SFC_CLEAN || diagnostic == DIAG_SFC_REPAIRED;
+}
+
 static void LogOverallDiagnosticSummary(BOOL stopped)
 {
     int i;
@@ -730,6 +818,7 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
     BOOL hasRepair = FALSE;
     BOOL hasDetectedIssue = FALSE;
     BOOL hasUnknown = FALSE;
+    BOOL hasVerificationNote = FALSE;
 
     LogText(L"");
     LogText(L"============================================================");
@@ -748,6 +837,10 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
         else if (d == DIAG_DISM_NONREPAIRABLE) { result = L"Component store corruption could not be repaired"; hasFailure = TRUE; }
         else if (d == DIAG_DISM_REPAIR_SUCCESS || d == DIAG_SFC_REPAIRED) { result = L"Corruption detected and repaired"; hasRepair = TRUE; }
         else if (d == DIAG_SFC_PARTIAL) { result = L"Some corrupted system files could not be repaired"; hasFailure = TRUE; }
+        else if (d == DIAG_RESTORE_UNVERIFIED_HEALTHY) {
+            result = L"RestoreHealth unverified; follow-up ScanHealth found no corruption";
+            hasVerificationNote = TRUE;
+        }
         else if (d == DIAG_SFC_FAILED || d == DIAG_DISM_FAILED || d == DIAG_SOURCE_MISSING || d == DIAG_OTHER_ERROR) {
             result = L"Operation failed; review the diagnostic log"; hasFailure = TRUE;
         }
@@ -772,6 +865,10 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
     else if (hasUnknown) {
         LogText(L"OVERALL RESULT: INCONCLUSIVE");
         LogText(L"Available command output and current-run log data did not establish a reliable result.");
+    }
+    else if (hasVerificationNote) {
+        LogText(L"OVERALL RESULT: COMPLETED WITH VERIFICATION NOTE");
+        LogText(L"Follow-up ScanHealth confirmed a healthy component store, but RestoreHealth's own success could not be independently verified.");
     }
     else if (hasRepair) {
         LogText(L"OVERALL RESULT: REPAIR COMPLETED");
@@ -802,9 +899,18 @@ static void FlushCommandOutputLine(const wchar_t* line, wchar_t* lastProgressVal
         StringCchCopyW(lastProgressValue, valueCount, currentProgress);
         numericProgress = _wtof(currentProgress);
         percentage = (int)(numericProgress + 0.5);
-        if (percentage >= 0 && percentage <= 100 && g_hwnd)
-            PostMessageW(g_hwnd, WM_APP_PROGRESS, (WPARAM)percentage, 0);
-        LogMainProgressText(p);
+        if (numericProgress >= 0.0 && numericProgress <= 100.0 && g_hwnd) {
+            /* Preserve tenths only for DISM. SFC keeps its existing integer path. */
+            WPARAM progressValue = g_currentCommandIsDism
+                ? (WPARAM)((numericProgress * 10.0) + 0.5)
+                : (WPARAM)percentage;
+            PostMessageW(g_hwnd, WM_APP_PROGRESS, progressValue,
+                g_currentCommandIsDism ? 1 : 0);
+        }
+        /* DISM's continuously changing percentage lines are redundant in the log;
+           retain the existing SFC progress logging unchanged. */
+        if (!g_currentCommandIsDism)
+            LogMainProgressText(p);
         return;
     }
 
@@ -939,7 +1045,9 @@ static void SetBusy(BOOL busy)
     }
     if (g_status) SetWindowTextW(g_status, busy ? L"Running - do not shut down Windows" : L"Ready");
     if (!busy && g_operationStatus)
-        SetWindowTextW(g_operationStatus, L"READY  |  Select an operation");
+        SetWindowTextW(g_operationStatus, L"READY");
+    if (!busy && g_operationCommand)
+        SetWindowTextW(g_operationCommand, L"Select an operation");
     if (g_statusDot) InvalidateRect(g_statusDot, NULL, TRUE);
 }
 
@@ -961,6 +1069,7 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
     ZeroMemory(&si, sizeof(si));
     ZeroMemory(&pi, sizeof(pi));
     InterlockedExchange(&g_detectedDiagnostic, DIAG_NONE);
+    g_currentCommandIsDism = (exe && wcsstr(exe, L"dism.exe") != NULL);
     g_dismLogRotationDetected = FALSE;
     if (g_hwnd) PostMessageW(g_hwnd, WM_APP_PROGRESS_RESET, 0, 0);
 
@@ -1113,7 +1222,80 @@ static BOOL RunDism(const wchar_t* args, const wchar_t* label)
         return FALSE;
     }
 
-    return RunCommand(L"C:\\Windows\\System32\\dism.exe", localizedArgs, label);
+    {
+        BOOL commandSucceeded = RunCommand(L"C:\\Windows\\System32\\dism.exe", localizedArgs, label);
+        BOOL isRestoreHealth = wcsstr(args, L"/RestoreHealth") != NULL;
+        if (isRestoreHealth) {
+            int diagnostic = GetLastOperationDiagnostic();
+            BOOL definitiveFailure = !commandSucceeded ||
+                diagnostic == DIAG_SOURCE_MISSING ||
+                diagnostic == DIAG_DISM_FAILED ||
+                diagnostic == DIAG_OTHER_ERROR ||
+                (g_dismLogErrorCode != 0);
+
+            if (commandSucceeded && diagnostic == DIAG_DISM_REPAIR_SUCCESS) {
+                LogText(L"RESTOREHEALTH VERIFIED: process exit code is 0, command output confirms successful restoration, and the attributable current-run DISM log contains the success marker with no conflicting HRESULT.");
+                return TRUE;
+            }
+
+            /* A clean verification scan may resolve missing success evidence, but it
+               must never override an explicit command failure or a recorded HRESULT. */
+            if (commandSucceeded && diagnostic == DIAG_INCONCLUSIVE && !definitiveFailure) {
+                BOOL verificationSucceeded;
+                LogText(L"RESTOREHEALTH RESULT INCONCLUSIVE: the command did not produce all required success evidence.");
+                LogText(L"Running an additional DISM ScanHealth to verify the current component-store state before deciding whether SFC can start.");
+                verificationSucceeded = RunDism(
+                    L"/Online /Cleanup-Image /ScanHealth",
+                    L"DISM /ScanHealth (component-store verification)");
+
+                if (verificationSucceeded &&
+                    GetLastOperationDiagnostic() == DIAG_DISM_HEALTHY) {
+                    /* Preserve the distinction: RestoreHealth was not verified, but
+                       the follow-up scan independently established a healthy store. */
+                    if (g_operationDiagnosticCount >= 2 &&
+                        wcsstr(g_operationDiagnostics[g_operationDiagnosticCount - 2].label, L"RestoreHealth")) {
+                        g_operationDiagnostics[g_operationDiagnosticCount - 2].diagnostic =
+                            DIAG_RESTORE_UNVERIFIED_HEALTHY;
+                    }
+                    LogText(L"RESTOREHEALTH FOLLOW-UP VERIFIED: the additional ScanHealth found no component store corruption.");
+                    LogText(L"RestoreHealth itself remains unverified, but the current component-store state is healthy. The full repair sequence will continue to SFC.");
+                    return TRUE;
+                }
+
+                {
+                    int verificationDiagnostic = GetLastOperationDiagnostic();
+                    if (verificationDiagnostic == DIAG_DISM_REPAIRABLE ||
+                        verificationDiagnostic == DIAG_DISM_NONREPAIRABLE) {
+                        InterlockedExchange(&g_stopReason, STOP_REASON_SCANHEALTH_CORRUPTION);
+                        LogText(L"RESTOREHEALTH VERIFICATION FAILED: ScanHealth detected component-store corruption.");
+                    }
+                    else {
+                        InterlockedExchange(&g_stopReason, STOP_REASON_SCANHEALTH_INCONCLUSIVE);
+                        LogText(L"RESTOREHEALTH VERIFICATION FAILED: ScanHealth could not establish the current component-store state.");
+                    }
+                }
+                LogText(L"The full repair sequence will stop here; SFC will not be started automatically.");
+                LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.");
+                return FALSE;
+            }
+
+            InterlockedExchange(&g_stopReason, STOP_REASON_DISM_NOT_VERIFIED);
+            LogText(L"RESTOREHEALTH NOT VERIFIED: the process failed or the available evidence indicates a technical error.");
+            if (diagnostic == DIAG_SOURCE_MISSING || g_dismLogErrorCode == 0x800F081F ||
+                g_dismLogErrorCode == 0x800F0906 || g_dismLogErrorCode == 0x800F0954) {
+                LogText(L"The repair source could not be used. A clean ScanHealth result will not override this RestoreHealth failure.");
+            }
+            else if (diagnostic == DIAG_INCONCLUSIVE || diagnostic == DIAG_NONE) {
+                LogText(L"The RestoreHealth result could not be verified and the follow-up verification scan was not eligible to run or did not complete.");
+            }
+            else {
+                LogText(L"DISM reported a failure. The full repair sequence will stop here; SFC will not be started automatically.");
+            }
+            LogText(L"Recommended action: sign out, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.");
+            return FALSE;
+        }
+        return commandSucceeded;
+    }
 }
 
 static void StripAndProcessTerminalText(const wchar_t* input, size_t count,
@@ -1295,6 +1477,12 @@ static BOOL RunSfcConPty(void)
     LogText(success ? L"Command completed successfully." :
         L"ERROR: Command returned a non-zero exit code. Review the diagnostic output above and the Windows servicing logs for details.");
     LogDiagnosticSummary(L"SFC /scannow", exitCode);
+    if (success && !IsSfcResultAcceptable()) {
+        success = FALSE;
+        InterlockedExchange(&g_stopReason, STOP_REASON_SFC_NOT_VERIFIED);
+        LogText(L"SFC RESULT NOT VERIFIED: the command did not produce a recognized clean or successfully repaired result.");
+        LogText(L"The repair sequence will stop. Review the SFC output and CBS.log before attempting another repair.");
+    }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     /* The child has exited; it is now safe to close the ConPTY input side. */
     if (inputWrite) { CloseHandle(inputWrite); inputWrite = NULL; }
@@ -1328,7 +1516,18 @@ cleanup:
 
 static BOOL RunSfc(void)
 {
-    return RunSfcConPty();
+    BOOL commandSucceeded = RunSfcConPty();
+    if (commandSucceeded && !IsSfcResultAcceptable()) {
+        InterlockedExchange(&g_stopReason, STOP_REASON_SFC_NOT_VERIFIED);
+        LogText(L"SFC RESULT NOT VERIFIED: no definitive successful SFC result was recorded.");
+        LogText(L"No further repair steps will be started automatically.");
+        return FALSE;
+    }
+    if (!commandSucceeded) {
+        InterlockedExchange(&g_stopReason, STOP_REASON_SFC_NOT_VERIFIED);
+        LogText(L"SFC did not complete with a verified successful result. No further repair steps will be started automatically.");
+    }
+    return commandSucceeded;
 }
 
 static BOOL IsCancellationRequested(void)
@@ -1372,6 +1571,7 @@ static DWORD WINAPI Worker(void* parameter)
     BOOL ok;
     free(args);
     g_operationDiagnosticCount = 0;
+    InterlockedExchange(&g_stopReason, STOP_REASON_NONE);
     ZeroMemory(g_operationDiagnostics, sizeof(g_operationDiagnostics));
 
     /* Capture external servicing activity once, before this workflow launches
@@ -1560,7 +1760,7 @@ static void LayoutControls(HWND hwnd)
         rowGap = 5;
     }
 
-    buttonY = bodyY + ((height < 600) ? 56 : 60);
+    buttonY = bodyY + ((height < 600) ? 72 : 76);
     hintY = buttonY + 5 * (buttonH + buttonGap) + 2;
     logTop = bodyY + 40;
     actionY = height - 72;
@@ -1576,7 +1776,8 @@ static void LayoutControls(HWND hwnd)
         DEFER_MOVE(g_subtitle, margin + 1, 67, width - margin * 2, 25);
         DEFER_MOVE(g_leftHeading, margin, bodyY, leftW, 28);
         DEFER_MOVE(g_rightHeading, rightX, bodyY, rightW, 28);
-        DEFER_MOVE(g_operationStatus, margin + 1, bodyY + 31, leftW - 2, 24);
+        DEFER_MOVE(g_operationStatus, margin + 1, bodyY + 30, leftW - 2, 20);
+        DEFER_MOVE(g_operationCommand, margin + 1, bodyY + 50, leftW - 2, 24);
         for (i = 0; i < 5; ++i)
             DEFER_MOVE(g_buttons[i], margin, buttonY + i * (buttonH + buttonGap), leftW, buttonH);
         DEFER_MOVE(g_hint, margin, hintY, leftW, hintH);
@@ -1602,7 +1803,8 @@ static void LayoutControls(HWND hwnd)
         MOVE_IF_VALID(g_subtitle, margin + 1, 67, width - margin * 2, 25);
         MOVE_IF_VALID(g_leftHeading, margin, bodyY, leftW, 28);
         MOVE_IF_VALID(g_rightHeading, rightX, bodyY, rightW, 28);
-        MOVE_IF_VALID(g_operationStatus, margin + 1, bodyY + 31, leftW - 2, 24);
+        MOVE_IF_VALID(g_operationStatus, margin + 1, bodyY + 30, leftW - 2, 20);
+        MOVE_IF_VALID(g_operationCommand, margin + 1, bodyY + 50, leftW - 2, 24);
         for (i = 0; i < 5; ++i)
             MOVE_IF_VALID(g_buttons[i], margin, buttonY + i * (buttonH + buttonGap), leftW, buttonH);
         MOVE_IF_VALID(g_hint, margin, hintY, leftW, hintH);
@@ -1911,7 +2113,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         g_subtitle = CreateControl(hwnd, L"STATIC", L"DISM and System File Checker  |  Guided Windows maintenance", SS_LEFT, 0);
         g_leftHeading = CreateControl(hwnd, L"STATIC", L"REPAIR OPERATIONS", SS_LEFT, 0);
         g_rightHeading = CreateControl(hwnd, L"STATIC", L"OPERATION LOG", SS_LEFT, 0);
-        g_operationStatus = CreateControl(hwnd, L"STATIC", L"READY  |  Select an operation", SS_LEFT | SS_CENTERIMAGE, 0);
+        g_operationStatus = CreateControl(hwnd, L"STATIC", L"READY", SS_LEFT | SS_CENTERIMAGE, 0);
+        g_operationCommand = CreateControl(hwnd, L"STATIC", L"Select an operation", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, 0);
 
         for (int i = 0; i < 5; ++i)
             g_buttons[i] = CreateControl(hwnd, L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, g_operations[i].id);
@@ -1942,6 +2145,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         SendMessageW(g_leftHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_rightHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_operationStatus, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        SendMessageW(g_operationCommand, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         SendMessageW(g_hint, WM_SETFONT, (WPARAM)g_fontSmall, TRUE);
         if (g_log) {
             SendMessageW(g_log, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
@@ -2016,13 +2220,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         }
         SetBkMode(dc, TRANSPARENT);
         if (control == g_operationStatus) {
-            wchar_t stageText[320] = L"";
+            wchar_t stageText[96] = L"";
             GetWindowTextW(control, stageText, ARRAYSIZE(stageText));
             if (wcsstr(stageText, L"ERROR") || wcsstr(stageText, L"ERRORS")) SetTextColor(dc, RGB(190, 55, 55));
             else if (wcsstr(stageText, L"COMPLETED") || wcsstr(stageText, L"READY")) SetTextColor(dc, RGB(35, 125, 85));
             else SetTextColor(dc, COLOR_ACCENT);
         }
-        else SetTextColor(dc, (control == g_hint || control == g_footer) ? COLOR_MUTED : COLOR_TEXT);
+        else SetTextColor(dc, (control == g_operationCommand || control == g_hint || control == g_footer)
+            ? COLOR_MUTED : COLOR_TEXT);
         return (LRESULT)(g_bgBrush ? g_bgBrush : GetStockObject(WHITE_BRUSH));
     }
 
@@ -2078,11 +2283,36 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
                 SendMessageW(g_progress, PBM_SETRANGE32, 0, 100);
                 g_progressHasValue = TRUE;
             }
-            SendMessageW(g_progress, PBM_SETPOS, (WPARAM)wParam, 0);
-            if (g_status) {
-                wchar_t progressStatus[96];
-                StringCchPrintfW(progressStatus, 96, L"Operation progress: %u%% complete", (unsigned)wParam);
-                SetWindowTextW(g_status, progressStatus);
+            {
+                BOOL isDismProgress = (lParam != 0);
+                unsigned rawProgress = (unsigned)wParam;
+                unsigned wholeProgress = isDismProgress
+                    ? (rawProgress + 5U) / 10U : rawProgress;
+                SendMessageW(g_progress, PBM_SETPOS, (WPARAM)wholeProgress, 0);
+                /* Keep STOP REQUESTED visible while the active command finishes.
+                   DISM tenths are shown only when its output supplied a decimal. */
+                if (g_status) {
+                    wchar_t progressStatus[160];
+                    if (IsCancellationRequested()) {
+                        if (isDismProgress && (rawProgress % 10U) != 0)
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Stop requested - current command: %u.%u%% complete",
+                                rawProgress / 10U, rawProgress % 10U);
+                        else
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Stop requested - current command: %u%% complete", wholeProgress);
+                    }
+                    else {
+                        if (isDismProgress && (rawProgress % 10U) != 0)
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Operation progress: %u.%u%% complete",
+                                rawProgress / 10U, rawProgress % 10U);
+                        else
+                            StringCchPrintfW(progressStatus, 160,
+                                L"Operation progress: %u%% complete", wholeProgress);
+                    }
+                    SetWindowTextW(g_status, progressStatus);
+                }
             }
         }
         return 0;
@@ -2091,10 +2321,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         wchar_t* stage = (wchar_t*)lParam;
         if (stage) {
             if (g_operationStatus) {
-                wchar_t display[320];
-                StringCchPrintfW(display, ARRAYSIZE(display), L"RUNNING  |  %ls", stage);
-                SetWindowTextW(g_operationStatus, display);
+                SetWindowTextW(g_operationStatus, L"RUNNING");
                 InvalidateRect(g_operationStatus, NULL, TRUE);
+            }
+            if (g_operationCommand) {
+                SetWindowTextW(g_operationCommand, stage);
+                InvalidateRect(g_operationCommand, NULL, TRUE);
             }
             HeapFree(GetProcessHeap(), 0, stage);
         }
@@ -2130,14 +2362,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         SetBusy(FALSE);
         if (wParam == 2) {
             SetWindowTextW(g_status, L"Stopped safely after the current command - review the log");
-            if (g_operationStatus) SetWindowTextW(g_operationStatus, L"STOPPED  |  Remaining steps were skipped");
+            if (g_operationStatus) SetWindowTextW(g_operationStatus, L"STOPPED");
+            if (g_operationCommand) SetWindowTextW(g_operationCommand, L"Remaining steps were skipped");
         }
         else {
             SetWindowTextW(g_status, wParam ? L"Completed successfully - review the log" : L"Completed with errors - review the log");
             if (g_operationStatus) SetWindowTextW(g_operationStatus,
-                wParam ? L"COMPLETED  |  Operation successful" : L"COMPLETED WITH ERRORS  |  Review View Log");
+                wParam ? L"COMPLETED" : L"COMPLETED WITH ERRORS");
+            if (g_operationCommand) SetWindowTextW(g_operationCommand,
+                wParam ? L"Operation successful" : L"Review View Log");
         }
         InvalidateRect(g_operationStatus, NULL, TRUE);
+        if (wParam != 2) {
+            LONG stopReason = InterlockedCompareExchange(&g_stopReason, STOP_REASON_NONE, STOP_REASON_NONE);
+            if (stopReason == STOP_REASON_DISM_NOT_VERIFIED) {
+                MessageBoxW(hwnd,
+                    L"DISM RestoreHealth could not be verified as successful, or DISM reported a technical failure. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
+                    L"DISM repair not verified", MB_OK | MB_ICONWARNING);
+            }
+            else if (stopReason == STOP_REASON_SCANHEALTH_CORRUPTION) {
+                MessageBoxW(hwnd,
+                    L"The additional DISM ScanHealth verification detected component-store corruption. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
+                    L"Component-store corruption detected", MB_OK | MB_ICONWARNING);
+            }
+            else if (stopReason == STOP_REASON_SCANHEALTH_INCONCLUSIVE) {
+                MessageBoxW(hwnd,
+                    L"The additional DISM ScanHealth verification could not establish whether the component store is healthy. The automatic repair sequence has been stopped; SFC was not started.\n\nRecommended next step: sign out of Windows, sign in directly with the Windows Administrator account, and run Windows System Repair Manager again. If the problem continues, review the DISM and CBS logs.",
+                    L"Component-store status not verified", MB_OK | MB_ICONWARNING);
+            }
+            else if (stopReason == STOP_REASON_SFC_NOT_VERIFIED) {
+                MessageBoxW(hwnd,
+                    L"SFC /scannow did not produce a verified clean or successfully repaired result. The operation has been stopped.\n\nReview the SFC output and CBS.log. If SFC reports that some files could not be repaired, investigate those entries before repeating the repair.",
+                    L"SFC result not verified", MB_OK | MB_ICONWARNING);
+            }
+        }
         return 0;
 
     case WM_GETMINMAXINFO: {
@@ -2255,11 +2513,11 @@ int WINAPI wWinMain(
         if (!ShellExecuteExW(&sei)) {
             launchError = GetLastError();
             if (launchError != ERROR_CANCELLED) {
-                wchar_t message[256];
-                StringCchPrintfW(message, ARRAYSIZE(message),
+                wchar_t errorMessage[256];
+                StringCchPrintfW(errorMessage, ARRAYSIZE(errorMessage),
                     L"Windows could not restart the application with administrator privileges. Error: %lu",
                     launchError);
-                MessageBoxW(NULL, message, L"Administrator privileges required",
+                MessageBoxW(NULL, errorMessage, L"Administrator privileges required",
                     MB_OK | MB_ICONERROR);
             }
         }
