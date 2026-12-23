@@ -63,5 +63,8 @@
   <ItemGroup>
     <None Include="resource.h" />
   </ItemGroup>
+  <ItemGroup>
+    <Image Include="resources\app.ico" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
