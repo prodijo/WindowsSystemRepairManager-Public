@@ -77,7 +77,13 @@ static const wchar_t* GetOperationName(int operation)
     }
 }
 
-typedef struct { int operation; } WORK_ARGS;
+typedef struct {
+    int operation;
+    unsigned runNumber;
+} WORK_ARGS;
+
+/* Count confirmed starts separately for each operation during this process session. */
+static unsigned g_operationRunCounts[5] = { 0, 0, 0, 0, 0 };
 
 typedef struct {
     int id;
@@ -94,15 +100,32 @@ static const OPERATION_INFO g_operations[5] = {
 };
 
 /* Log destinations: 0 = main log and View Log, 1 = main log only. */
+#define LOG_RULE_WIDTH 84
+
+static void LogText(const wchar_t* text);
+
+static void LogRuleLine(void)
+{
+    wchar_t rule[LOG_RULE_WIDTH + 1];
+    size_t i;
+    for (i = 0; i < LOG_RULE_WIDTH; ++i) rule[i] = L'=';
+    rule[LOG_RULE_WIDTH] = L'\0';
+    LogText(rule);
+}
+
 static void PostLogText(const wchar_t* text, WPARAM destination)
 {
     size_t len;
     wchar_t* copy;
+
     if (!text || !g_hwnd) return;
+
     len = wcslen(text);
     copy = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, (len + 1) * sizeof(wchar_t));
     if (!copy) return;
+
     memcpy(copy, text, (len + 1) * sizeof(wchar_t));
+
     if (!PostMessageW(g_hwnd, WM_APP_LOG, destination, (LPARAM)copy))
         HeapFree(GetProcessHeap(), 0, copy);
 }
@@ -116,6 +139,55 @@ static void LogText(const wchar_t* text)
 static void LogMainProgressText(const wchar_t* text)
 {
     PostLogText(text, 1);
+}
+
+static void LogSectionHeader(const wchar_t* title)
+{
+    wchar_t rule[LOG_RULE_WIDTH + 1];
+    wchar_t heading[LOG_RULE_WIDTH + 1];
+    size_t titleLength = title ? wcslen(title) : 0;
+    size_t copyLength = titleLength > LOG_RULE_WIDTH ? LOG_RULE_WIDTH : titleLength;
+    size_t start = (LOG_RULE_WIDTH - copyLength) / 2;
+    size_t i;
+
+    for (i = 0; i < LOG_RULE_WIDTH; ++i) {
+        rule[i] = L'=';
+        heading[i] = L' ';
+    }
+    rule[LOG_RULE_WIDTH] = L'\0';
+    heading[LOG_RULE_WIDTH] = L'\0';
+    if (copyLength > 0) memcpy(heading + start, title, copyLength * sizeof(wchar_t));
+
+    LogText(L"");
+    LogText(rule);
+    LogText(heading);
+    LogText(rule);
+}
+
+static void LogTestRunHeader(int operation, unsigned runNumber)
+{
+    wchar_t title[240];
+
+    StringCchPrintfW(title, _countof(title), L"TEST: %s (RUN %u)",
+        GetOperationName(operation), runNumber);
+    LogSectionHeader(title);
+}
+
+static void LogTestRunSummary(ULONGLONG startedAt, const wchar_t* result)
+{
+    wchar_t line[256];
+    ULONGLONG elapsedSeconds = (GetTickCount64() - startedAt) / 1000;
+    unsigned long hours = (unsigned long)(elapsedSeconds / 3600);
+    unsigned long minutes = (unsigned long)((elapsedSeconds % 3600) / 60);
+    unsigned long seconds = (unsigned long)(elapsedSeconds % 60);
+
+    LogSectionHeader(L"TEST SUMMARY");
+    StringCchPrintfW(line, _countof(line), L"Duration: %02lu:%02lu:%02lu",
+        hours, minutes, seconds);
+    LogText(line);
+    StringCchPrintfW(line, _countof(line), L"Result: %s", result ? result : L"UNKNOWN");
+    LogText(line);
+    LogRuleLine();
 }
 
 /* Update the visible operation indicator on the UI thread. */
@@ -820,10 +892,7 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
     BOOL hasUnknown = FALSE;
     BOOL hasVerificationNote = FALSE;
 
-    LogText(L"");
-    LogText(L"============================================================");
-    LogText(L"DIAGNOSTIC RESULT");
-    LogText(L"============================================================");
+    LogSectionHeader(L"DIAGNOSTIC RESULT");
 
     if (g_operationDiagnosticCount == 0) hasUnknown = TRUE;
 
@@ -854,7 +923,7 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
         }
     }
 
-    LogText(L"------------------------------------------------------------");
+    LogRuleLine();
     if (stopped) {
         LogText(L"OVERALL RESULT: INCOMPLETE");
         LogText(L"The operation was stopped before all selected steps were completed.");
@@ -880,7 +949,7 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
     else {
         LogText(L"OVERALL RESULT: NO ISSUES DETECTED");
     }
-    LogText(L"============================================================");
+    LogRuleLine();
 }
 
 static void FlushCommandOutputLine(const wchar_t* line, wchar_t* lastProgressValue, size_t valueCount)
@@ -1596,6 +1665,8 @@ static DWORD WINAPI Worker(void* parameter)
 {
     WORK_ARGS* args = (WORK_ARGS*)parameter;
     int operation = args->operation;
+    unsigned runNumber = args->runNumber;
+    ULONGLONG testStartedAt = GetTickCount64();
     BOOL ok;
     free(args);
     g_operationDiagnosticCount = 0;
@@ -1606,14 +1677,13 @@ static DWORD WINAPI Worker(void* parameter)
        its own DISM/SFC processes. Do not re-scan between steps: TrustedInstaller
        may remain active after a command started by this application. */
     g_concurrentServicingDetected = IsOtherServicingClientRunning();
-    LogText(L"============================================================");
+    LogTestRunHeader(operation, runNumber);
     LogText(L"Windows System Repair Manager - operation started");
     {
         wchar_t selectedLine[256];
-        StringCchPrintfW(selectedLine, 256, L"Selected operation: %s", GetOperationName(operation));
+        StringCchPrintfW(selectedLine, _countof(selectedLine), L"Selected operation: %s", GetOperationName(operation));
         LogText(selectedLine);
     }
-    LogText(L"============================================================");
     ok = RunOperation(operation);
     LogText(L"");
     if (IsCancellationRequested()) {
@@ -1621,12 +1691,14 @@ static DWORD WINAPI Worker(void* parameter)
         LogText(L"The current command finished.");
         LogText(L"Remaining repair steps were skipped.");
         LogOverallDiagnosticSummary(TRUE);
+        LogTestRunSummary(testStartedAt, L"STOPPED - remaining steps were skipped");
         PostMessageW(g_hwnd, WM_OPERATION_DONE, 2, 0);
     }
     else {
         LogText(ok ? L"RESULT: Operation completed successfully."
             : L"RESULT: Operation did not complete successfully. Check the command exit code and diagnostic messages above. A non-zero exit code indicates that the command reported a problem; it does not by itself identify the cause.");
         LogOverallDiagnosticSummary(FALSE);
+        LogTestRunSummary(testStartedAt, ok ? L"SUCCESS" : L"FAILED - review diagnostic details");
         PostMessageW(g_hwnd, WM_OPERATION_DONE, (WPARAM)ok, 0);
     }
     return 0;
@@ -1635,6 +1707,7 @@ static DWORD WINAPI Worker(void* parameter)
 static void StartOperation(int operation)
 {
     WORK_ARGS* args;
+    unsigned nextRunNumber;
     if (g_worker) return;
 
     if (MessageBoxW(g_hwnd,
@@ -1650,7 +1723,9 @@ static void StartOperation(int operation)
         return;
     }
 
+    nextRunNumber = g_operationRunCounts[operation] + 1;
     args->operation = operation;
+    args->runNumber = nextRunNumber;
     InterlockedExchange(&g_cancelRequested, 0);
     SetBusy(TRUE);
     PostOperationStage(GetOperationName(operation));
@@ -1659,6 +1734,10 @@ static void StartOperation(int operation)
         free(args);
         SetBusy(FALSE);
         MessageBoxW(g_hwnd, L"Could not start the operation thread.", L"Error", MB_ICONERROR);
+    }
+    else {
+        /* A run is counted only after Windows successfully creates its worker thread. */
+        g_operationRunCounts[operation] = nextRunNumber;
     }
 }
 
