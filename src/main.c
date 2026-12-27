@@ -1549,16 +1549,44 @@ static BOOL RunOperation(int op)
         return RunDism(L"/Online /Cleanup-Image /RestoreHealth", L"DISM /Online /Cleanup-Image /RestoreHealth");
     case 3:
         return RunSfc();
-    case 4:
+    case 4: {
+        int checkHealthDiagnostic;
+        int scanHealthDiagnostic;
+
         LogText(L"Starting the complete repair sequence.");
+
+        /* Step 1: Check whether Windows has already recorded component-store corruption. */
         if (IsCancellationRequested()) return FALSE;
         ok = RunDism(L"/Online /Cleanup-Image /CheckHealth", L"DISM /CheckHealth");
         if (!ok || IsCancellationRequested()) return FALSE;
+        checkHealthDiagnostic = GetLastOperationDiagnostic();
+
+        /* Step 2: Perform the full scan before deciding whether repair is necessary. */
         ok = RunDism(L"/Online /Cleanup-Image /ScanHealth", L"DISM /ScanHealth");
         if (!ok || IsCancellationRequested()) return FALSE;
-        ok = RunDism(L"/Online /Cleanup-Image /RestoreHealth", L"DISM /RestoreHealth");
-        if (!ok || IsCancellationRequested()) return FALSE;
+        scanHealthDiagnostic = GetLastOperationDiagnostic();
+
+        /*
+         * Skip RestoreHealth only when BOTH diagnostic commands explicitly report
+         * a healthy component store. Unknown or inconclusive results are not treated
+         * as healthy; in those cases the normal RestoreHealth validation path runs.
+         */
+        if (checkHealthDiagnostic == DIAG_DISM_HEALTHY &&
+            scanHealthDiagnostic == DIAG_DISM_HEALTHY) {
+            LogText(L"RESTOREHEALTH SKIPPED: CheckHealth and ScanHealth both confirmed that the component store is healthy.");
+            LogText(L"No component-store repair is needed. Continuing with SFC /scannow.");
+        }
+        else {
+            LogText(L"RESTOREHEALTH REQUIRED: at least one initial DISM check detected a problem or could not confirm a healthy component store.");
+            if (IsCancellationRequested()) return FALSE;
+            ok = RunDism(L"/Online /Cleanup-Image /RestoreHealth", L"DISM /RestoreHealth");
+            if (!ok || IsCancellationRequested()) return FALSE;
+        }
+
+        /* SFC is the final step after the DISM checks and any required repair. */
+        if (IsCancellationRequested()) return FALSE;
         return RunSfc();
+    }
     default:
         return FALSE;
     }
