@@ -75,6 +75,7 @@ static volatile LONG g_cancelRequested = 0;
 static volatile LONG g_stopReason = STOP_REASON_NONE;
 
 static BOOL IsCancellationRequested(void);
+static BOOL IsAdmin(void);
 
 static const wchar_t* GetOperationName(int operation)
 {
@@ -2687,8 +2688,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         g_headerBrush = CreateSolidBrush(COLOR_HEADER);
 
         LogText(L"Windows System Repair Manager " APP_VERSION);
-        LogText(L"Administrator privileges are active (elevated process token verified).");
-        LogText(L"DISM and SFC child processes will inherit this elevated token.");
+        if (IsAdmin()) {
+            LogText(L"Administrator privileges are active (elevated process token verified).");
+            LogText(L"DISM and SFC child processes will inherit this elevated token.");
+        }
+        else {
+            LogText(L"Application started with standard user privileges.");
+            LogText(L"Administrator privileges are required for DISM and SFC operations.");
+        }
         LogText(L"Select a diagnostic or repair operation.");
         ShowWindow(g_progress, SW_HIDE);
         ShowWindow(g_cancelButton, SW_HIDE);
@@ -3007,48 +3014,16 @@ int WINAPI wWinMain(
     MSG message;
     HWND window;
     HANDLE singleInstanceMutex;
+    BOOL isAdmin;
     (void)previous;
     (void)commandLine;
 
-    if (!IsAdmin()) {
-        wchar_t executable[MAX_PATH];
-        SHELLEXECUTEINFOW sei;
-        DWORD launchError;
-        executable[0] = L'\0';
-        if (!GetModuleFileNameW(NULL, executable, ARRAYSIZE(executable))) {
-            MessageBoxW(NULL,
-                L"Windows System Repair Manager could not determine its executable path.",
-                L"Administrator privileges required", MB_OK | MB_ICONERROR);
-            return 1;
-        }
-        ZeroMemory(&sei, sizeof(sei));
-        sei.cbSize = sizeof(sei);
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-        sei.lpVerb = L"runas";
-        sei.lpFile = executable;
-        sei.nShow = SW_SHOWNORMAL;
-        if (!ShellExecuteExW(&sei)) {
-            launchError = GetLastError();
-            if (launchError != ERROR_CANCELLED) {
-                wchar_t errorMessage[256];
-                StringCchPrintfW(errorMessage, ARRAYSIZE(errorMessage),
-                    L"Windows could not restart the application with administrator privileges. Error: %lu",
-                    launchError);
-                MessageBoxW(NULL, errorMessage, L"Administrator privileges required",
-                    MB_OK | MB_ICONERROR);
-            }
-        }
-        else if (sei.hProcess) {
-            CloseHandle(sei.hProcess);
-        }
-        return 0;
-    }
+    isAdmin = IsAdmin();
 
     /*
-     * Enforce one elevated instance per interactive Windows session.
-     * Create the mutex AFTER elevation: otherwise the unelevated launcher
-     * could hold it while starting the elevated process and block that process.
-     * The mutex handle remains open for the lifetime of this process.
+     * Acquire the single-instance lock before showing the UI. If elevation is
+     * accepted, release it before relaunching so the elevated process can
+     * acquire the same lock. The elevated process then owns it for its lifetime.
      */
     SetLastError(ERROR_SUCCESS);
     singleInstanceMutex = CreateMutexW(NULL, FALSE,
@@ -3142,6 +3117,65 @@ int WINAPI wWinMain(
     g_hwnd = window;
     ShowWindow(window, showCommand);
     UpdateWindow(window);
+
+    /* The main window is now visible before Windows displays the UAC prompt. */
+    if (!isAdmin) {
+        int answer = MessageBoxW(window,
+            L"Windows System Repair Manager has started. Administrator privileges are required to run DISM and SFC operations.\n\n"
+            L"Restart the application with administrator privileges now?",
+            L"Administrator privileges required",
+            MB_ICONINFORMATION | MB_YESNO | MB_DEFBUTTON1);
+
+        if (answer != IDYES) {
+            DestroyWindow(window);
+            CloseHandle(singleInstanceMutex);
+            return 0;
+        }
+        else {
+            wchar_t executable[MAX_PATH];
+            SHELLEXECUTEINFOW sei;
+            DWORD launchError;
+
+            executable[0] = L'\0';
+            if (!GetModuleFileNameW(NULL, executable, ARRAYSIZE(executable))) {
+                MessageBoxW(window,
+                    L"Windows System Repair Manager could not determine its executable path.",
+                    L"Administrator privileges required", MB_OK | MB_ICONERROR);
+                DestroyWindow(window);
+                CloseHandle(singleInstanceMutex);
+                return 1;
+            }
+
+            ZeroMemory(&sei, sizeof(sei));
+            sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            sei.lpFile = executable;
+            sei.nShow = SW_SHOWNORMAL;
+
+            /* Release the lock so the elevated instance can acquire it. */
+            CloseHandle(singleInstanceMutex);
+            singleInstanceMutex = NULL;
+
+            if (!ShellExecuteExW(&sei)) {
+                launchError = GetLastError();
+                if (launchError != ERROR_CANCELLED) {
+                    wchar_t errorMessage[256];
+                    StringCchPrintfW(errorMessage, ARRAYSIZE(errorMessage),
+                        L"Windows could not restart the application with administrator privileges. Error: %lu",
+                        launchError);
+                    MessageBoxW(window, errorMessage,
+                        L"Administrator privileges required", MB_OK | MB_ICONERROR);
+                }
+            }
+            else if (sei.hProcess) {
+                CloseHandle(sei.hProcess);
+            }
+
+            DestroyWindow(window);
+            return 0;
+        }
+    }
 
     while (GetMessageW(&message, NULL, 0, 0) > 0) {
         TranslateMessage(&message);
