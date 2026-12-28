@@ -2111,7 +2111,7 @@ static void SaveLog(void)
     /* Open the native save dialog directly; Windows chooses its initial folder. */
     if (!ShowLogSaveDialog(g_hwnd, path, ARRAYSIZE(path))) return;
 
-    /* OFN_OVERWRITEPROMPT in the native save dialog already confirms replacement. */
+    /* FOS_OVERWRITEPROMPT in IFileSaveDialog already confirms replacement. */
 
     /* Snapshot the event log before writing so the file contains one consistent buffer. */
     if (g_eventLogLength > (((SIZE_T)-1) / sizeof(wchar_t)) - 1) {
@@ -3026,16 +3026,17 @@ int WINAPI wWinMain(
     isAdmin = IsAdmin();
 
     /*
-     * Acquire the single-instance lock before showing the UI. If elevation is
-     * accepted, release it before relaunching so the elevated process can
-     * acquire the same lock. The elevated process then owns it for its lifetime.
+     * Create or open the named single-instance mutex before showing the UI.
+     * Keep its handle open for the lifetime of this instance. Before an
+     * elevation relaunch, close the handle so the elevated process can create
+     * or open the same named mutex.
+     *
+     * The explicit DACL grants authenticated users access, while the medium
+     * mandatory integrity label allows both standard- and high-integrity
+     * processes in this session to use the mutex. Without this security
+     * descriptor, a later standard-integrity launch may be denied access to
+     * an object created by an elevated process.
      */
-     /*
-      * Use an explicit DACL and a medium mandatory integrity label so that
-      * both the normal and elevated instances of this same user's session can
-      * open the mutex. A default high-integrity mutex can otherwise be
-      * inaccessible to a later non-elevated launch.
-      */
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
         L"D:(A;;GA;;;AU)S:(ML;;NW;;;ME)",
         SDDL_REVISION_1,
