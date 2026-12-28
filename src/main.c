@@ -1,11 +1,13 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
+#define COBJMACROS
 #include <windows.h>
 #include <consoleapi.h>
 #include "../resource.h"
 #include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
 #include <tlhelp32.h>
 #include <strsafe.h>
@@ -14,6 +16,11 @@
 #include <wchar.h>
 #include <wctype.h>
 #include <ctype.h>
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "ole32.lib")
 
 #define ID_CHECK       1001
 #define ID_SCAN        1002
@@ -24,7 +31,8 @@
 #define ID_SAVE        1007
 #define ID_CANCEL      1008
 #define ID_VIEW        1009
-#define APP_VERSION    L"1.0.9"
+#define APP_VERSION    L"1.0.9.1"
+#define ABOUT_VERSION  L"1.0.9.2"
 #define ID_LOG         2001
 #define ID_STATUS      2002
 #define ID_PROGRESS    2003
@@ -41,8 +49,8 @@
 #define COLOR_TEXT     RGB(32, 45, 61)
 #define COLOR_MUTED    RGB(101, 116, 139)
 #define COLOR_CARD     RGB(255, 255, 255)
-#define COLOR_LOG_BG   RGB(16, 25, 39)
-#define COLOR_LOG_TEXT RGB(224, 232, 242)
+#define COLOR_LOG_BG   RGB(255, 255, 255)
+#define COLOR_LOG_TEXT RGB(32, 38, 46)
 
 static HWND g_hwnd, g_log, g_status, g_progress;
 static HWND g_buttons[5], g_title, g_subtitle, g_leftHeading, g_rightHeading;
@@ -77,13 +85,7 @@ static const wchar_t* GetOperationName(int operation)
     }
 }
 
-typedef struct {
-    int operation;
-    unsigned runNumber;
-} WORK_ARGS;
-
-/* Count confirmed starts separately for each operation during this process session. */
-static unsigned g_operationRunCounts[5] = { 0, 0, 0, 0, 0 };
+typedef struct { int operation; } WORK_ARGS;
 
 typedef struct {
     int id;
@@ -96,36 +98,19 @@ static const OPERATION_INFO g_operations[5] = {
     { ID_SCAN,    L"DISM  |  ScanHealth",    L"Performs a more detailed scan of the Windows component store." },
     { ID_RESTORE, L"DISM  |  RestoreHealth", L"Attempts to repair the component store using Windows repair sources." },
     { ID_SFC,     L"SFC  |  ScanNow",        L"Scans protected Windows system files and repairs integrity violations." },
-    { ID_FULL,    L"Run full repair sequence", L"CheckHealth, ScanHealth, RestoreHealth, verification if needed, then SFC /scannow." }
+    { ID_FULL,    L"Run full repair sequence", L"Runs CheckHealth and ScanHealth, repairs only when needed, then runs SFC /scannow." }
 };
 
 /* Log destinations: 0 = main log and View Log, 1 = main log only. */
-#define LOG_RULE_WIDTH 84
-
-static void LogText(const wchar_t* text);
-
-static void LogRuleLine(void)
-{
-    wchar_t rule[LOG_RULE_WIDTH + 1];
-    size_t i;
-    for (i = 0; i < LOG_RULE_WIDTH; ++i) rule[i] = L'=';
-    rule[LOG_RULE_WIDTH] = L'\0';
-    LogText(rule);
-}
-
 static void PostLogText(const wchar_t* text, WPARAM destination)
 {
     size_t len;
     wchar_t* copy;
-
     if (!text || !g_hwnd) return;
-
     len = wcslen(text);
     copy = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, (len + 1) * sizeof(wchar_t));
     if (!copy) return;
-
     memcpy(copy, text, (len + 1) * sizeof(wchar_t));
-
     if (!PostMessageW(g_hwnd, WM_APP_LOG, destination, (LPARAM)copy))
         HeapFree(GetProcessHeap(), 0, copy);
 }
@@ -139,55 +124,6 @@ static void LogText(const wchar_t* text)
 static void LogMainProgressText(const wchar_t* text)
 {
     PostLogText(text, 1);
-}
-
-static void LogSectionHeader(const wchar_t* title)
-{
-    wchar_t rule[LOG_RULE_WIDTH + 1];
-    wchar_t heading[LOG_RULE_WIDTH + 1];
-    size_t titleLength = title ? wcslen(title) : 0;
-    size_t copyLength = titleLength > LOG_RULE_WIDTH ? LOG_RULE_WIDTH : titleLength;
-    size_t start = (LOG_RULE_WIDTH - copyLength) / 2;
-    size_t i;
-
-    for (i = 0; i < LOG_RULE_WIDTH; ++i) {
-        rule[i] = L'=';
-        heading[i] = L' ';
-    }
-    rule[LOG_RULE_WIDTH] = L'\0';
-    heading[LOG_RULE_WIDTH] = L'\0';
-    if (copyLength > 0) memcpy(heading + start, title, copyLength * sizeof(wchar_t));
-
-    LogText(L"");
-    LogText(rule);
-    LogText(heading);
-    LogText(rule);
-}
-
-static void LogTestRunHeader(int operation, unsigned runNumber)
-{
-    wchar_t title[240];
-
-    StringCchPrintfW(title, _countof(title), L"TEST: %s (RUN %u)",
-        GetOperationName(operation), runNumber);
-    LogSectionHeader(title);
-}
-
-static void LogTestRunSummary(ULONGLONG startedAt, const wchar_t* result)
-{
-    wchar_t line[256];
-    ULONGLONG elapsedSeconds = (GetTickCount64() - startedAt) / 1000;
-    unsigned long hours = (unsigned long)(elapsedSeconds / 3600);
-    unsigned long minutes = (unsigned long)((elapsedSeconds % 3600) / 60);
-    unsigned long seconds = (unsigned long)(elapsedSeconds % 60);
-
-    LogSectionHeader(L"TEST SUMMARY");
-    StringCchPrintfW(line, _countof(line), L"Duration: %02lu:%02lu:%02lu",
-        hours, minutes, seconds);
-    LogText(line);
-    StringCchPrintfW(line, _countof(line), L"Result: %s", result ? result : L"UNKNOWN");
-    LogText(line);
-    LogRuleLine();
 }
 
 /* Update the visible operation indicator on the UI thread. */
@@ -877,6 +813,85 @@ static int GetLastOperationDiagnostic(void)
     return g_operationDiagnostics[g_operationDiagnosticCount - 1].diagnostic;
 }
 
+/* Locale-aware timestamps: follow the user's Windows regional date/time settings. */
+static void FormatLocalTimestamp(wchar_t* output, size_t outputCount)
+{
+    SYSTEMTIME now;
+    wchar_t datePart[80] = L"", timePart[80] = L"";
+    GetLocalTime(&now);
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &now, NULL,
+        datePart, (int)_countof(datePart), NULL);
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &now, NULL,
+        timePart, (int)_countof(timePart));
+    StringCchPrintfW(output, outputCount, L"%s %s", datePart, timePart);
+}
+
+static unsigned GetPriorTestCount(const wchar_t* label)
+{
+    unsigned count = 0;
+    int i;
+    if (!label) return 0;
+    for (i = 0; i < g_operationDiagnosticCount; ++i) {
+        if (_wcsicmp(g_operationDiagnostics[i].label, label) == 0)
+            ++count;
+    }
+    return count;
+}
+
+static void BeginLogTest(const wchar_t* label, ULONGLONG* startedAt)
+{
+    wchar_t timestamp[180], heading[320];
+    unsigned occurrence = GetPriorTestCount(label) + 1;
+    FormatLocalTimestamp(timestamp, _countof(timestamp));
+    if (startedAt) *startedAt = GetTickCount64();
+    LogText(L"");
+    LogText(L"============================================================");
+    if (occurrence > 1)
+        StringCchPrintfW(heading, _countof(heading), L"TEST: %s  (RUN %u)", label ? label : L"Operation", occurrence);
+    else
+        StringCchPrintfW(heading, _countof(heading), L"TEST: %s", label ? label : L"Operation");
+    LogText(heading);
+    StringCchPrintfW(heading, _countof(heading), L"Started: %s", timestamp);
+    LogText(heading);
+    LogText(L"============================================================");
+}
+
+static const wchar_t* GetDiagnosticResultText(int diagnostic, DWORD exitCode)
+{
+    if (diagnostic == DIAG_DISM_HEALTHY || diagnostic == DIAG_SFC_CLEAN)
+        return L"SUCCESS - no corruption or integrity violations detected";
+    if (diagnostic == DIAG_DISM_REPAIR_SUCCESS || diagnostic == DIAG_SFC_REPAIRED)
+        return L"SUCCESS - detected problems were reported as repaired";
+    if (diagnostic == DIAG_DISM_REPAIRABLE)
+        return L"WARNING - component-store errors detected; repair may be needed";
+    if (diagnostic == DIAG_DISM_NONREPAIRABLE || diagnostic == DIAG_SFC_PARTIAL ||
+        diagnostic == DIAG_SFC_FAILED || diagnostic == DIAG_DISM_FAILED ||
+        diagnostic == DIAG_SOURCE_MISSING || diagnostic == DIAG_OTHER_ERROR)
+        return L"FAILED / ATTENTION REQUIRED - review the diagnostic details";
+    if (diagnostic == DIAG_RESTORE_UNVERIFIED_HEALTHY || diagnostic == DIAG_INCONCLUSIVE || diagnostic == DIAG_NONE)
+        return L"NOT CONFIRMED - available evidence was insufficient";
+    return exitCode == 0 ? L"COMPLETED - review diagnostic details" : L"FAILED - command returned an error";
+}
+
+static void EndLogTest(ULONGLONG startedAt, int diagnostic, DWORD exitCode)
+{
+    wchar_t line[256], timestamp[180];
+    ULONGLONG elapsed = startedAt ? GetTickCount64() - startedAt : 0;
+    unsigned hours = (unsigned)(elapsed / 3600000ULL);
+    unsigned minutes = (unsigned)((elapsed / 60000ULL) % 60ULL);
+    unsigned seconds = (unsigned)((elapsed / 1000ULL) % 60ULL);
+    FormatLocalTimestamp(timestamp, _countof(timestamp));
+    LogText(L"------------------------------------------------------------");
+    StringCchPrintfW(line, _countof(line), L"RESULT: %s", GetDiagnosticResultText(diagnostic, exitCode));
+    LogText(line);
+    StringCchPrintfW(line, _countof(line), L"Completed: %s", timestamp);
+    LogText(line);
+    StringCchPrintfW(line, _countof(line), L"Duration: %02u:%02u:%02u", hours, minutes, seconds);
+    LogText(line);
+    LogText(L"============================================================");
+}
+
+
 static BOOL IsSfcResultAcceptable(void)
 {
     int diagnostic = GetLastOperationDiagnostic();
@@ -892,64 +907,89 @@ static void LogOverallDiagnosticSummary(BOOL stopped)
     BOOL hasUnknown = FALSE;
     BOOL hasVerificationNote = FALSE;
 
-    LogSectionHeader(L"DIAGNOSTIC RESULT");
+    LogText(L"");
+    LogText(L"============================================================");
+    LogText(L"OPERATION SUMMARY");
+    LogText(L"============================================================");
 
     if (g_operationDiagnosticCount == 0) hasUnknown = TRUE;
 
     for (i = 0; i < g_operationDiagnosticCount; ++i) {
         const OPERATION_DIAGNOSTIC* item = &g_operationDiagnostics[i];
-        const wchar_t* result = L"Result inconclusive";
+        const wchar_t* result = L"Result could not be confirmed";
         int d = item->diagnostic;
-        if (d == DIAG_DISM_HEALTHY) result = L"No component store corruption detected";
-        else if (d == DIAG_SFC_CLEAN) result = L"No system file integrity violations found";
-        else if (d == DIAG_DISM_REPAIRABLE) { result = L"Component store corruption detected"; hasDetectedIssue = TRUE; }
-        else if (d == DIAG_DISM_NONREPAIRABLE) { result = L"Component store corruption could not be repaired"; hasFailure = TRUE; }
-        else if (d == DIAG_DISM_REPAIR_SUCCESS || d == DIAG_SFC_REPAIRED) { result = L"Corruption detected and repaired"; hasRepair = TRUE; }
-        else if (d == DIAG_SFC_PARTIAL) { result = L"Some corrupted system files could not be repaired"; hasFailure = TRUE; }
+
+        if (d == DIAG_DISM_HEALTHY) result = L"Windows component store is healthy";
+        else if (d == DIAG_SFC_CLEAN) result = L"No damaged Windows system files found";
+        else if (d == DIAG_DISM_REPAIRABLE) {
+            result = L"Windows component store has errors; repair may be needed";
+            hasDetectedIssue = TRUE;
+        }
+        else if (d == DIAG_DISM_NONREPAIRABLE) {
+            result = L"Windows component store could not be repaired";
+            hasFailure = TRUE;
+        }
+        else if (d == DIAG_DISM_REPAIR_SUCCESS || d == DIAG_SFC_REPAIRED) {
+            result = L"Detected problems were reported as repaired";
+            hasRepair = TRUE;
+        }
+        else if (d == DIAG_SFC_PARTIAL) {
+            result = L"Some damaged Windows files could not be repaired";
+            hasFailure = TRUE;
+        }
         else if (d == DIAG_RESTORE_UNVERIFIED_HEALTHY) {
-            result = L"RestoreHealth unverified; follow-up ScanHealth found no corruption";
+            result = L"Follow-up check found no errors; repair result could not be fully confirmed";
             hasVerificationNote = TRUE;
         }
         else if (d == DIAG_SFC_FAILED || d == DIAG_DISM_FAILED || d == DIAG_SOURCE_MISSING || d == DIAG_OTHER_ERROR) {
-            result = L"Operation failed; review the diagnostic log"; hasFailure = TRUE;
+            result = L"The operation reported an error. See the log details.";
+            hasFailure = TRUE;
         }
-        else if (d == DIAG_INCONCLUSIVE || d == DIAG_NONE) hasUnknown = TRUE;
+        else if (d == DIAG_INCONCLUSIVE || d == DIAG_NONE) {
+            hasUnknown = TRUE;
+        }
 
         {
-            wchar_t line[320];
-            StringCchPrintfW(line, _countof(line), L"%s: %s",
-                item->label[0] ? item->label : L"Operation", result);
+            wchar_t line[384];
+            LogText(item->label[0] ? item->label : L"Operation");
+            StringCchPrintfW(line, _countof(line), L"  Result: %s", result);
             LogText(line);
         }
     }
 
-    LogRuleLine();
+    LogText(L"------------------------------------------------------------");
+    LogText(L"OVERALL RESULT");
+
     if (stopped) {
-        LogText(L"OVERALL RESULT: INCOMPLETE");
-        LogText(L"The operation was stopped before all selected steps were completed.");
+        LogText(L"OPERATION STOPPED");
+        LogText(L"The operation was stopped before all selected steps finished.");
     }
     else if (hasFailure) {
-        LogText(L"OVERALL RESULT: ISSUES REQUIRE ATTENTION");
+        LogText(L"PROBLEM DETECTED");
+        LogText(L"One or more steps reported an error or could not complete the repair.");
     }
     else if (hasUnknown) {
-        LogText(L"OVERALL RESULT: INCONCLUSIVE");
-        LogText(L"Available command output and current-run log data did not establish a reliable result.");
+        LogText(L"RESULT COULD NOT BE CONFIRMED");
+        LogText(L"There was not enough information to confirm the Windows status.");
     }
     else if (hasVerificationNote) {
-        LogText(L"OVERALL RESULT: COMPLETED WITH VERIFICATION NOTE");
-        LogText(L"Follow-up ScanHealth confirmed a healthy component store, but RestoreHealth's own success could not be independently verified.");
+        LogText(L"COMPLETED - CHECK RESULT");
+        LogText(L"The follow-up check found no errors, but the repair could not be fully confirmed.");
     }
     else if (hasRepair) {
-        LogText(L"OVERALL RESULT: REPAIR COMPLETED");
-        LogText(L"A repair was reported as successful. Run a follow-up scan to verify the final state.");
+        LogText(L"REPAIRS COMPLETED SUCCESSFULLY");
+        LogText(L"Run a follow-up scan to check the current Windows status.");
     }
     else if (hasDetectedIssue) {
-        LogText(L"OVERALL RESULT: ISSUES DETECTED");
+        LogText(L"ISSUE DETECTED");
+        LogText(L"The scan detected component-store corruption. Review the recommended repair steps.");
     }
     else {
-        LogText(L"OVERALL RESULT: NO ISSUES DETECTED");
+        LogText(L"NO ISSUES DETECTED");
+        LogText(L"The completed checks did not detect the reported types of corruption.");
     }
-    LogRuleLine();
+
+    LogText(L"============================================================");
 }
 
 static void FlushCommandOutputLine(const wchar_t* line, wchar_t* lastProgressValue, size_t valueCount)
@@ -1073,24 +1113,68 @@ static void ClearEventLogBuffer(void)
     if (g_eventLogBuffer) g_eventLogBuffer[0] = L'\0';
 }
 
+/* Configure the standard Win32 EDIT control for plain-text log output.
+   Rich Edit formatting is intentionally not used. */
+static void ConfigurePlainLog(HWND edit)
+{
+    if (!edit) return;
+    SendMessageW(edit, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);
+}
+
+/* Append one plain-text line. The standard EDIT control handles the text,
+   selection and scrolling without loading Rich Edit or applying formatting. */
+static void AppendPlainLogLine(HWND edit, const wchar_t* text)
+{
+    LONG end;
+    if (!edit || !text) return;
+
+    end = (LONG)GetWindowTextLengthW(edit);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)end, (LPARAM)end);
+    SendMessageW(edit, EM_REPLACESEL, FALSE, (LPARAM)text);
+    SendMessageW(edit, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
+    end = (LONG)GetWindowTextLengthW(edit);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)end, (LPARAM)end);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
+}
+
 static void AppendLogOnUiThread(const wchar_t* text)
 {
-    int n;
     if (!text) return;
+
+    /* Keep the plain-text event buffer unchanged for Save Log, while both
+       visible plain-text EDIT controls receive the same complete lines. */
     AppendEventLogBuffer(text);
-    if (!g_log) return;
-    n = GetWindowTextLengthW(g_log);
-    SendMessageW(g_log, EM_SETSEL, (WPARAM)n, (LPARAM)n);
-    SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)text);
-    SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
-    SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
-    if (g_logViewEdit) {
-        int vn = GetWindowTextLengthW(g_logViewEdit);
-        SendMessageW(g_logViewEdit, EM_SETSEL, (WPARAM)vn, (LPARAM)vn);
-        SendMessageW(g_logViewEdit, EM_REPLACESEL, FALSE, (LPARAM)text);
-        SendMessageW(g_logViewEdit, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
-        SendMessageW(g_logViewEdit, EM_SCROLLCARET, 0, 0);
+    if (g_log) AppendPlainLogLine(g_log, text);
+    if (g_logViewEdit) AppendPlainLogLine(g_logViewEdit, text);
+}
+
+static void PopulatePlainLogFromBuffer(HWND edit, const wchar_t* buffer)
+{
+    const wchar_t* line;
+    wchar_t* p;
+    wchar_t* copy;
+    size_t length;
+    if (!edit) return;
+    SetWindowTextW(edit, L"");
+    if (!buffer || !*buffer) return;
+
+    length = wcslen(buffer);
+    copy = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, (length + 1) * sizeof(wchar_t));
+    if (!copy) return;
+    memcpy(copy, buffer, (length + 1) * sizeof(wchar_t));
+
+    line = copy;
+    for (p = copy; ; ++p) {
+        if (*p == L'\r' || *p == L'\n' || *p == L'\0') {
+            wchar_t saved = *p;
+            *p = L'\0';
+            if (saved && (p > line || line == copy)) AppendPlainLogLine(edit, line);
+            if (!saved) break;
+            if (saved == L'\r' && p[1] == L'\n') ++p;
+            line = p + 1;
+        }
     }
+    HeapFree(GetProcessHeap(), 0, copy);
 }
 
 static void SetBusy(BOOL busy)
@@ -1134,6 +1218,9 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
     size_t outputLineLength = 0;
     DWORD exitCode = 1;
     BOOL success = FALSE;
+    ULONGLONG testStartedAt = 0;
+    BOOL testSectionStarted = FALSE;
+    int diagnosticCountAtStart = g_operationDiagnosticCount;
 
     ZeroMemory(&si, sizeof(si));
     ZeroMemory(&pi, sizeof(pi));
@@ -1171,8 +1258,8 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
     if (label && wcsstr(label, L"SFC")) CaptureSfcCbsStartOffset();
     if (label && wcsstr(label, L"DISM")) CaptureDismLogStartOffset();
     PostOperationStage(label);
-    LogText(L"");
-    LogText(label);
+    BeginLogTest(label, &testStartedAt);
+    testSectionStarted = TRUE;
     StringCchPrintfW(line, 256, L"Executable: %s", exe);
     LogText(line);
     StringCchPrintfW(line, 256, L"Arguments: %s", args);
@@ -1268,11 +1355,21 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
     LogText(success ? L"Command completed successfully." :
         L"ERROR: Command returned a non-zero exit code. Review the diagnostic output above and the Windows servicing logs for details.");
     LogDiagnosticSummary(label, exitCode);
+    EndLogTest(testStartedAt,
+        g_operationDiagnosticCount > diagnosticCountAtStart ? GetLastOperationDiagnostic() : DIAG_NONE,
+        exitCode);
+    testSectionStarted = FALSE;
 
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
 cleanup:
+    if (testSectionStarted) {
+        EndLogTest(testStartedAt,
+            g_operationDiagnosticCount > diagnosticCountAtStart ? GetLastOperationDiagnostic() : DIAG_NONE,
+            exitCode);
+        testSectionStarted = FALSE;
+    }
     if (wr) CloseHandle(wr);
     if (rd) CloseHandle(rd);
     if (wide) HeapFree(GetProcessHeap(), 0, wide);
@@ -1411,6 +1508,9 @@ static BOOL RunSfcConPty(void)
     int escapeState = 0;
     BOOL success = FALSE, attributesInitialized = FALSE;
     BOOL outputPipeErrorLogged = FALSE;
+    ULONGLONG testStartedAt = 0;
+    BOOL testSectionStarted = FALSE;
+    int diagnosticCountAtStart = g_operationDiagnosticCount;
     ULONGLONG processExitObservedAt = 0;
     DWORD exitCode = 1;
     HRESULT hr;
@@ -1473,7 +1573,8 @@ static BOOL RunSfcConPty(void)
         goto cleanup;
     }
     si.lpAttributeList = attributes;
-    LogText(L""); LogText(L"SFC /scannow");
+    BeginLogTest(L"SFC /scannow", &testStartedAt);
+    testSectionStarted = TRUE;
     LogText(L"Executable: C:\\Windows\\System32\\sfc.exe");
     LogText(L"Arguments: /scannow");
     LogText(L"Starting process with Windows pseudo-console to capture SFC progress...");
@@ -1546,6 +1647,10 @@ static BOOL RunSfcConPty(void)
     LogText(success ? L"Command completed successfully." :
         L"ERROR: Command returned a non-zero exit code. Review the diagnostic output above and the Windows servicing logs for details.");
     LogDiagnosticSummary(L"SFC /scannow", exitCode);
+    EndLogTest(testStartedAt,
+        g_operationDiagnosticCount > diagnosticCountAtStart ? GetLastOperationDiagnostic() : DIAG_NONE,
+        exitCode);
+    testSectionStarted = FALSE;
     if (success && !IsSfcResultAcceptable()) {
         success = FALSE;
         InterlockedExchange(&g_stopReason, STOP_REASON_SFC_NOT_VERIFIED);
@@ -1569,6 +1674,12 @@ fallback:
     return RunCommand(L"C:\\Windows\\System32\\sfc.exe", L"/scannow", L"SFC /scannow (fallback mode)");
 
 cleanup:
+    if (testSectionStarted) {
+        EndLogTest(testStartedAt,
+            g_operationDiagnosticCount > diagnosticCountAtStart ? GetLastOperationDiagnostic() : DIAG_NONE,
+            exitCode);
+        testSectionStarted = FALSE;
+    }
     if (attributes) {
         if (attributesInitialized) DeleteProcThreadAttributeList(attributes);
         HeapFree(GetProcessHeap(), 0, attributes);
@@ -1665,8 +1776,6 @@ static DWORD WINAPI Worker(void* parameter)
 {
     WORK_ARGS* args = (WORK_ARGS*)parameter;
     int operation = args->operation;
-    unsigned runNumber = args->runNumber;
-    ULONGLONG testStartedAt = GetTickCount64();
     BOOL ok;
     free(args);
     g_operationDiagnosticCount = 0;
@@ -1677,13 +1786,14 @@ static DWORD WINAPI Worker(void* parameter)
        its own DISM/SFC processes. Do not re-scan between steps: TrustedInstaller
        may remain active after a command started by this application. */
     g_concurrentServicingDetected = IsOtherServicingClientRunning();
-    LogTestRunHeader(operation, runNumber);
+    LogText(L"============================================================");
     LogText(L"Windows System Repair Manager - operation started");
     {
         wchar_t selectedLine[256];
-        StringCchPrintfW(selectedLine, _countof(selectedLine), L"Selected operation: %s", GetOperationName(operation));
+        StringCchPrintfW(selectedLine, 256, L"Selected operation: %s", GetOperationName(operation));
         LogText(selectedLine);
     }
+    LogText(L"============================================================");
     ok = RunOperation(operation);
     LogText(L"");
     if (IsCancellationRequested()) {
@@ -1691,14 +1801,12 @@ static DWORD WINAPI Worker(void* parameter)
         LogText(L"The current command finished.");
         LogText(L"Remaining repair steps were skipped.");
         LogOverallDiagnosticSummary(TRUE);
-        LogTestRunSummary(testStartedAt, L"STOPPED - remaining steps were skipped");
         PostMessageW(g_hwnd, WM_OPERATION_DONE, 2, 0);
     }
     else {
         LogText(ok ? L"RESULT: Operation completed successfully."
             : L"RESULT: Operation did not complete successfully. Check the command exit code and diagnostic messages above. A non-zero exit code indicates that the command reported a problem; it does not by itself identify the cause.");
         LogOverallDiagnosticSummary(FALSE);
-        LogTestRunSummary(testStartedAt, ok ? L"SUCCESS" : L"FAILED - review diagnostic details");
         PostMessageW(g_hwnd, WM_OPERATION_DONE, (WPARAM)ok, 0);
     }
     return 0;
@@ -1707,7 +1815,6 @@ static DWORD WINAPI Worker(void* parameter)
 static void StartOperation(int operation)
 {
     WORK_ARGS* args;
-    unsigned nextRunNumber;
     if (g_worker) return;
 
     if (MessageBoxW(g_hwnd,
@@ -1723,9 +1830,7 @@ static void StartOperation(int operation)
         return;
     }
 
-    nextRunNumber = g_operationRunCounts[operation] + 1;
     args->operation = operation;
-    args->runNumber = nextRunNumber;
     InterlockedExchange(&g_cancelRequested, 0);
     SetBusy(TRUE);
     PostOperationStage(GetOperationName(operation));
@@ -1734,10 +1839,6 @@ static void StartOperation(int operation)
         free(args);
         SetBusy(FALSE);
         MessageBoxW(g_hwnd, L"Could not start the operation thread.", L"Error", MB_ICONERROR);
-    }
-    else {
-        /* A run is counted only after Windows successfully creates its worker thread. */
-        g_operationRunCounts[operation] = nextRunNumber;
     }
 }
 
@@ -1749,48 +1850,441 @@ static HWND CreateControl(HWND parent, const wchar_t* className, const wchar_t* 
         0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
 }
 
+#define LOG_SAVE_OTHER       1002
+#define LOG_SAVE_CANCEL      1003
+
+#define ID_SAVE_OTHER_BUTTON 5102
+#define ID_SAVE_CANCEL_BUTTON 5103
+
+typedef struct {
+    int result;
+} LOG_SAVE_DIALOG_STATE;
+
+static LRESULT CALLBACK LogSaveChoiceWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    LOG_SAVE_DIALOG_STATE* state = (LOG_SAVE_DIALOG_STATE*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    switch (message) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+            (LONG_PTR)((CREATESTRUCTW*)lParam)->lpCreateParams);
+        return TRUE;
+
+    case WM_CREATE:
+    {
+        HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        HWND control;
+
+        /* Use a compact, conventional layout with standard Windows controls.
+           Keep the explanatory text left-aligned and group the buttons at the
+           lower-right, with widths close to normal Windows dialog buttons. */
+        control = CreateWindowExW(0, L"STATIC",
+            L"Choose a folder for the operation log:",
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            16, 16, 312, 20, hwnd, NULL, GetModuleHandleW(NULL), NULL);
+        if (control) SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
+
+        control = CreateWindowExW(0, L"BUTTON", L"Choose location...",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            142, 54, 112, 26, hwnd, (HMENU)(INT_PTR)ID_SAVE_OTHER_BUTTON,
+            GetModuleHandleW(NULL), NULL);
+        if (control) SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
+
+        control = CreateWindowExW(0, L"BUTTON", L"Cancel",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            262, 54, 76, 26, hwnd, (HMENU)(INT_PTR)ID_SAVE_CANCEL_BUTTON,
+            GetModuleHandleW(NULL), NULL);
+        if (control) SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
+        return 0;
+    }
+
+    case WM_COMMAND:
+        if (state) {
+            switch (LOWORD(wParam)) {
+            case ID_SAVE_OTHER_BUTTON:
+                state->result = LOG_SAVE_OTHER;
+                DestroyWindow(hwnd);
+                return 0;
+            case ID_SAVE_CANCEL_BUTTON:
+                state->result = LOG_SAVE_CANCEL;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+        }
+        break;
+
+    case WM_CLOSE:
+        if (state) state->result = LOG_SAVE_CANCEL;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+/* A compact native Win32 choice window; no TaskDialog or additional UI library. */
+static int ChooseLogSaveLocation(HWND owner)
+{
+    static const wchar_t className[] = L"WSRM_LogSaveChoiceWindow";
+    static BOOL classRegistered = FALSE;
+    WNDCLASSEXW wc;
+    LOG_SAVE_DIALOG_STATE state;
+    HWND dialog;
+    RECT ownerRect;
+    int x, y;
+    MSG msg;
+    BOOL ownerWasEnabled = FALSE;
+
+    state.result = LOG_SAVE_CANCEL;
+
+    if (!classRegistered) {
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = LogSaveChoiceWndProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = className;
+        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            return LOG_SAVE_CANCEL;
+        classRegistered = TRUE;
+    }
+
+    x = CW_USEDEFAULT;
+    y = CW_USEDEFAULT;
+    if (owner && GetWindowRect(owner, &ownerRect)) {
+        x = ownerRect.left + ((ownerRect.right - ownerRect.left) - 360) / 2;
+        y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - 132) / 2;
+    }
+
+    dialog = CreateWindowExW(WS_EX_DLGMODALFRAME,
+        className, L"Windows System Repair Manager - Save Log",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP,
+        x, y, 360, 132, owner, NULL, GetModuleHandleW(NULL), &state);
+    if (!dialog) return LOG_SAVE_CANCEL;
+
+    if (owner && IsWindowEnabled(owner)) {
+        EnableWindow(owner, FALSE);
+        ownerWasEnabled = TRUE;
+    }
+    ShowWindow(dialog, SW_SHOW);
+    UpdateWindow(dialog);
+    SetForegroundWindow(dialog);
+    SetFocus(GetDlgItem(dialog, ID_SAVE_OTHER_BUTTON));
+
+    while (IsWindow(dialog)) {
+        BOOL gotMessage = GetMessageW(&msg, NULL, 0, 0);
+        if (gotMessage <= 0) {
+            if (gotMessage == 0) PostQuitMessage((int)msg.wParam);
+            state.result = LOG_SAVE_CANCEL;
+            if (IsWindow(dialog)) DestroyWindow(dialog);
+            break;
+        }
+        if (!IsDialogMessageW(dialog, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (ownerWasEnabled && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    return state.result;
+}
+
+/* Use the native Windows save dialog and explicitly select the requested start folder. */
+static BOOL ShowLogSaveDialog(HWND owner, wchar_t* outputPath, size_t outputCount,
+    const wchar_t* requestedInitialFolder)
+{
+    IFileSaveDialog* dialog = NULL;
+    IShellItem* folderItem = NULL;
+    IShellItem* resultItem = NULL;
+    PWSTR selectedPath = NULL;
+    HRESULT hr = E_FAIL;
+    HRESULT initResult;
+    DWORD options = 0;
+    BOOL success = FALSE;
+    BOOL uninitializeCom = FALSE;
+
+    if (!outputPath || outputCount == 0 || !requestedInitialFolder ||
+        !requestedInitialFolder[0])
+        return FALSE;
+    outputPath[0] = L'\0';
+
+    initResult = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(initResult))
+        uninitializeCom = TRUE;
+    else if (initResult != RPC_E_CHANGED_MODE) {
+        MessageBoxW(owner, L"The file dialog could not be initialized.",
+            L"Save log", MB_ICONERROR | MB_OK);
+        return FALSE;
+    }
+
+    hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
+        &IID_IFileSaveDialog, (void**)&dialog);
+    if (FAILED(hr) || !dialog) goto cleanup;
+
+    hr = IFileSaveDialog_GetOptions(dialog, &options);
+    if (FAILED(hr)) goto cleanup;
+    hr = IFileSaveDialog_SetOptions(dialog,
+        options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT);
+    if (FAILED(hr)) goto cleanup;
+    hr = IFileSaveDialog_SetTitle(dialog, L"Choose where to save the operation log");
+    if (FAILED(hr)) goto cleanup;
+    hr = IFileSaveDialog_SetFileName(dialog, L"WindowsSystemRepairManager-log.txt");
+    if (FAILED(hr)) goto cleanup;
+    hr = IFileSaveDialog_SetDefaultExtension(dialog, L"txt");
+    if (FAILED(hr)) goto cleanup;
+
+    hr = SHCreateItemFromParsingName(requestedInitialFolder, NULL,
+        &IID_IShellItem, (void**)&folderItem);
+    if (FAILED(hr) || !folderItem) goto cleanup;
+
+    /* SetFolder overrides the last-used folder and starts each dialog in C:\\Users. */
+    hr = IFileSaveDialog_SetFolder(dialog, folderItem);
+    if (FAILED(hr)) goto cleanup;
+
+    hr = IFileSaveDialog_Show(dialog, owner);
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) goto cleanup;
+    if (FAILED(hr)) goto cleanup;
+
+    hr = IFileSaveDialog_GetResult(dialog, &resultItem);
+    if (FAILED(hr) || !resultItem) goto cleanup;
+    hr = IShellItem_GetDisplayName(resultItem, SIGDN_FILESYSPATH, &selectedPath);
+    if (FAILED(hr) || !selectedPath || !selectedPath[0]) goto cleanup;
+
+    hr = StringCchCopyW(outputPath, outputCount, selectedPath);
+    if (FAILED(hr)) {
+        outputPath[0] = L'\0';
+        MessageBoxW(owner, L"The selected file path is too long. The log was not saved.",
+            L"Save log", MB_ICONERROR | MB_OK);
+        goto cleanup;
+    }
+    success = TRUE;
+
+cleanup:
+    if (!success && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        wchar_t message[256];
+        StringCchPrintfW(message, ARRAYSIZE(message),
+            L"The save dialog could not be opened or completed. HRESULT: 0x%08lX",
+            (unsigned long)hr);
+        MessageBoxW(owner, message, L"Save log", MB_ICONERROR | MB_OK);
+    }
+    if (selectedPath) CoTaskMemFree(selectedPath);
+    if (resultItem) IShellItem_Release(resultItem);
+    if (folderItem) IShellItem_Release(folderItem);
+    if (dialog) IFileSaveDialog_Release(dialog);
+    if (uninitializeCom) CoUninitialize();
+    return success;
+}
+
+/* Return a user-facing path for files inside the interactive user's Downloads
+   folder. Resolve the shell user's known folder because this process may be
+   running under a different elevated account. The filesystem path is unchanged. */
+static void GetLocalizedLogDisplayPath(const wchar_t* filePath,
+    wchar_t* displayPath, size_t displayPathCount)
+{
+    typedef BOOL(WINAPI* PFN_OPENPROCESSTOKEN)(HANDLE, DWORD, PHANDLE);
+    HWND shellWindow = NULL;
+    DWORD shellProcessId = 0;
+    HANDLE shellProcess = NULL;
+    HANDLE shellToken = NULL;
+    HMODULE advapiModule = NULL;
+    BOOL unloadAdvapi = FALSE;
+    PFN_OPENPROCESSTOKEN openProcessTokenFn = NULL;
+    PWSTR downloadsPath = NULL;
+    PWSTR localizedName = NULL;
+    PIDLIST_ABSOLUTE downloadsIdList = NULL;
+    HRESULT hr = E_FAIL;
+    size_t downloadsLength;
+    size_t filePathLength;
+
+    if (!displayPath || displayPathCount == 0) return;
+    displayPath[0] = L'\0';
+    if (!filePath || !filePath[0]) return;
+
+    /* The application can be elevated with alternate credentials. In that case,
+       a NULL known-folder token resolves the administrator's profile, not the
+       interactive desktop user's Downloads folder. */
+    shellWindow = GetShellWindow();
+    if (!shellWindow) goto fallback;
+    GetWindowThreadProcessId(shellWindow, &shellProcessId);
+    if (shellProcessId == 0) goto fallback;
+
+    shellProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellProcessId);
+    if (!shellProcess) goto fallback;
+
+    advapiModule = GetModuleHandleW(L"advapi32.dll");
+    if (!advapiModule) {
+        advapiModule = LoadLibraryW(L"advapi32.dll");
+        if (!advapiModule) goto fallback;
+        unloadAdvapi = TRUE;
+    }
+    {
+        FARPROC openProcessTokenAddress = GetProcAddress(advapiModule, "OpenProcessToken");
+        if (openProcessTokenAddress)
+            memcpy(&openProcessTokenFn, &openProcessTokenAddress, sizeof(openProcessTokenFn));
+    }
+    if (!openProcessTokenFn || !openProcessTokenFn(shellProcess, TOKEN_QUERY, &shellToken))
+        goto fallback;
+
+    hr = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT,
+        shellToken, &downloadsPath);
+    if (FAILED(hr) || !downloadsPath || !downloadsPath[0]) goto fallback;
+
+    downloadsLength = wcslen(downloadsPath);
+    while (downloadsLength > 3 && downloadsPath[downloadsLength - 1] == L'\\')
+        downloadsPath[--downloadsLength] = L'\0';
+    filePathLength = wcslen(filePath);
+    if (filePathLength < downloadsLength ||
+        _wcsnicmp(filePath, downloadsPath, downloadsLength) != 0 ||
+        (filePath[downloadsLength] != L'\\' && filePath[downloadsLength] != L'\0'))
+        goto fallback;
+
+    hr = SHGetKnownFolderIDList(&FOLDERID_Downloads, KF_FLAG_DEFAULT,
+        shellToken, &downloadsIdList);
+    if (FAILED(hr) || !downloadsIdList) goto fallback;
+
+    hr = SHGetNameFromIDList(downloadsIdList, SIGDN_NORMALDISPLAY, &localizedName);
+    if (FAILED(hr) || !localizedName || !localizedName[0]) goto fallback;
+
+    {
+        const wchar_t* relativePath = filePath + downloadsLength;
+        if (*relativePath == L'\\') ++relativePath;
+        if (SUCCEEDED(StringCchPrintfW(displayPath, displayPathCount,
+            L"%s\\%s", localizedName, relativePath)))
+            goto cleanup;
+    }
+
+fallback:
+    /* Preserve a useful path if shell localization is unavailable. */
+    StringCchCopyW(displayPath, displayPathCount, filePath);
+
+cleanup:
+    if (localizedName) CoTaskMemFree(localizedName);
+    if (downloadsIdList) CoTaskMemFree(downloadsIdList);
+    if (downloadsPath) CoTaskMemFree(downloadsPath);
+    if (shellToken) CloseHandle(shellToken);
+    if (shellProcess) CloseHandle(shellProcess);
+    if (unloadAdvapi && advapiModule) FreeLibrary(advapiModule);
+}
+
 static void SaveLog(void)
 {
-    OPENFILENAMEW ofn;
-    wchar_t path[MAX_PATH] = L"WindowsSystemRepairManager-log.txt";
-    int length;
-    wchar_t* buffer;
-    HANDLE file;
+    wchar_t path[MAX_PATH] = L"";
+    wchar_t usersFolder[] = L"C:\\Users";
+    int saveChoice;
+    wchar_t* buffer = NULL;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    SIZE_T dataBytes = 0;
+    SIZE_T offset = 0;
     DWORD written = 0;
-    ZeroMemory(&ofn, sizeof(ofn));
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = L"Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0";
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"txt";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn)) return;
+    DWORD errorCode = ERROR_SUCCESS;
+    BOOL saveSucceeded = FALSE;
+    BOOL closeSucceeded = TRUE;
+    const WORD bom = 0xFEFF;
 
-    /* Save the concise event log, not the main window's percentage progress stream. */
-    length = (int)g_eventLogLength;
-    buffer = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-        ((SIZE_T)length + 1) * sizeof(wchar_t));
-    if (!buffer) {
-        MessageBoxW(g_hwnd, L"Could not allocate memory for the log.", L"Save log", MB_ICONERROR);
+    /* Always let the user select the destination; never use the elevated account's profile implicitly. */
+    saveChoice = ChooseLogSaveLocation(g_hwnd);
+    if (saveChoice != LOG_SAVE_OTHER) return;
+    if (!ShowLogSaveDialog(g_hwnd, path, ARRAYSIZE(path), usersFolder)) return;
+
+    /* OFN_OVERWRITEPROMPT in the native save dialog already confirms replacement. */
+
+    /* Snapshot the event log before writing so the file contains one consistent buffer. */
+    if (g_eventLogLength > (((SIZE_T)-1) / sizeof(wchar_t)) - 1) {
+        MessageBoxW(g_hwnd, L"The log is too large to save.", L"Save log", MB_ICONERROR | MB_OK);
         return;
     }
-    if (g_eventLogBuffer && g_eventLogLength)
-        memcpy(buffer, g_eventLogBuffer, g_eventLogLength * sizeof(wchar_t));
-    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (g_eventLogLength > 0 && !g_eventLogBuffer) {
+        MessageBoxW(g_hwnd, L"The log buffer is unavailable. The log could not be saved.",
+            L"Save log", MB_ICONERROR | MB_OK);
+        return;
+    }
+
+    dataBytes = (SIZE_T)g_eventLogLength * sizeof(wchar_t);
+    buffer = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        ((SIZE_T)g_eventLogLength + 1) * sizeof(wchar_t));
+    if (!buffer) {
+        MessageBoxW(g_hwnd, L"Could not allocate memory for the log.", L"Save log", MB_ICONERROR | MB_OK);
+        return;
+    }
+    if (dataBytes > 0)
+        memcpy(buffer, g_eventLogBuffer, dataBytes);
+
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) {
-        MessageBoxW(g_hwnd, L"Could not create the log file.", L"Save log", MB_ICONERROR);
+        errorCode = GetLastError();
+        goto save_cleanup;
+    }
+
+    /* Write UTF-16 LE BOM, then all log bytes. Handle partial writes explicitly. */
+    written = 0;
+    if (!WriteFile(file, &bom, sizeof(bom), &written, NULL)) {
+        errorCode = GetLastError();
+        goto save_cleanup;
+    }
+    if (written != sizeof(bom)) {
+        errorCode = ERROR_WRITE_FAULT;
+        goto save_cleanup;
+    }
+
+    while (offset < dataBytes) {
+        SIZE_T remaining = dataBytes - offset;
+        DWORD chunk = remaining > (SIZE_T)0x7FFFFFFF ? 0x7FFFFFFF : (DWORD)remaining;
+        written = 0;
+        if (!WriteFile(file, (const BYTE*)buffer + offset, chunk, &written, NULL)) {
+            errorCode = GetLastError();
+            goto save_cleanup;
+        }
+        if (written == 0 || written > chunk) {
+            errorCode = ERROR_WRITE_FAULT;
+            goto save_cleanup;
+        }
+        offset += written;
+    }
+
+    if (!FlushFileBuffers(file)) {
+        errorCode = GetLastError();
+        goto save_cleanup;
+    }
+    saveSucceeded = TRUE;
+
+save_cleanup:
+    if (file != INVALID_HANDLE_VALUE) {
+        closeSucceeded = CloseHandle(file);
+        if (!closeSucceeded && saveSucceeded) {
+            errorCode = GetLastError();
+            saveSucceeded = FALSE;
+        }
+    }
+    if (buffer) HeapFree(GetProcessHeap(), 0, buffer);
+
+    if (saveSucceeded) {
+        wchar_t message[MAX_PATH + 160];
+        wchar_t displayPath[MAX_PATH + 64];
+
+        GetLocalizedLogDisplayPath(path, displayPath, ARRAYSIZE(displayPath));
+        StringCchPrintfW(message, ARRAYSIZE(message),
+            L"The operation log was saved successfully.\n\nFile:\n%s",
+            displayPath[0] ? displayPath : path);
+        MessageBoxW(g_hwnd, message, L"Log saved",
+            MB_ICONINFORMATION | MB_OK);
     }
     else {
-        /* UTF-16 LE log file with BOM */
-        {
-            const WORD bom = 0xFEFF;
-            WriteFile(file, &bom, sizeof(bom), &written, NULL);
-            WriteFile(file, buffer, (DWORD)(wcslen(buffer) * sizeof(wchar_t)), &written, NULL);
+        wchar_t systemMessage[256] = L"";
+        wchar_t message[MAX_PATH + 512];
+        if (errorCode != ERROR_SUCCESS) {
+            FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                NULL, errorCode, 0, systemMessage, ARRAYSIZE(systemMessage), NULL);
         }
-        CloseHandle(file);
+        StringCchPrintfW(message, ARRAYSIZE(message),
+            L"The log could not be saved completely.\n\nFile:\n%s\n\nError: %lu\n%s",
+            path, (unsigned long)errorCode,
+            systemMessage[0] ? systemMessage : L"Windows did not provide an error description.");
+        MessageBoxW(g_hwnd, message, L"Save log failed", MB_ICONERROR | MB_OK);
     }
-    HeapFree(GetProcessHeap(), 0, buffer);
 }
 
 static void LayoutControls(HWND hwnd)
@@ -1940,11 +2434,12 @@ static LRESULT CALLBACK LogViewProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
             12, 12, 700, 460, hwnd, (HMENU)(INT_PTR)1, GetModuleHandleW(NULL), NULL);
         if (g_logViewEdit) {
+            ConfigurePlainLog(g_logViewEdit);
             SetWindowSubclass(g_logViewEdit, LogEditSubclassProc, 2, 0);
             SendMessageW(g_logViewEdit, WM_SETFONT, (WPARAM)g_fontMono, TRUE);
             SendMessageW(g_logViewEdit, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);
             if (g_eventLogBuffer)
-                SetWindowTextW(g_logViewEdit, g_eventLogBuffer);
+                PopulatePlainLogFromBuffer(g_logViewEdit, g_eventLogBuffer);
         }
         CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
             620, 484, 92, 32, hwnd, (HMENU)(INT_PTR)2, GetModuleHandleW(NULL), NULL);
@@ -2105,7 +2600,7 @@ static LRESULT CALLBACK AboutProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         if (iconControl && icon)
             SendMessageW(iconControl, STM_SETICON, (WPARAM)icon, 0);
 
-        StringCchPrintfW(versionText, ARRAYSIZE(versionText), L"Version %ls", APP_VERSION);
+        StringCchPrintfW(versionText, ARRAYSIZE(versionText), L"Version %ls", ABOUT_VERSION);
         AboutAddRow(hwnd, instance, L"Windows System Repair Manager", 116, 30, 440, 34,
             SS_LEFT | SS_CENTERIMAGE, TRUE);
         AboutAddRow(hwnd, instance, versionText, 116, 66, 440, 28,
@@ -2234,8 +2729,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY |
             WS_VSCROLL | WS_HSCROLL | ES_NOHIDESEL,
             0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_LOG, GetModuleHandleW(NULL), NULL);
-        if (g_log)
+        if (g_log) {
+            ConfigurePlainLog(g_log);
             SetWindowSubclass(g_log, LogEditSubclassProc, 1, 0);
+        }
         g_progress = CreateControl(hwnd, PROGRESS_CLASSW, L"", PBS_SMOOTH, ID_PROGRESS);
         g_statusDot = CreateControl(hwnd, L"STATIC", L"", SS_OWNERDRAW, 0);
         g_status = CreateControl(hwnd, L"STATIC", L"Ready - select an operation", SS_LEFT, ID_STATUS);
@@ -2342,7 +2839,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         HDC dc = (HDC)wParam;
         SetTextColor(dc, COLOR_LOG_TEXT);
         SetBkColor(dc, COLOR_LOG_BG);
-        return (LRESULT)(g_logBrush ? g_logBrush : GetStockObject(BLACK_BRUSH));
+        return (LRESULT)(g_logBrush ? g_logBrush : GetStockObject(WHITE_BRUSH));
     }
 
     case WM_COMMAND:
@@ -2444,13 +2941,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         wchar_t* text = (wchar_t*)lParam;
         if (text) {
             if (wParam == 1) {
-                int n = g_log ? GetWindowTextLengthW(g_log) : 0;
-                if (g_log) {
-                    SendMessageW(g_log, EM_SETSEL, (WPARAM)n, (LPARAM)n);
-                    SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)text);
-                    SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
-                    SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
-                }
+                if (g_log) AppendPlainLogLine(g_log, text);
             }
             else {
                 AppendLogOnUiThread(text);
