@@ -4,7 +4,7 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 
 ![Windows System Repair Manager](images/windows-system-repair-manager3.png)
 
-**Version:** 1.0.9.0  
+**Version:** 1.0.9.2  
 **Platform:** Windows 10 / Windows 11 (x64)
 
 ## Included operations
@@ -15,7 +15,7 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 - SFC `/scannow`
 - Full sequence: CheckHealth, ScanHealth, RestoreHealth, and then SFC. An additional ScanHealth verification is performed when the RestoreHealth result is inconclusive.
 
-The application requires administrator privileges. Administrator elevation is verified before repair operations are executed. DISM and SFC child processes inherit the elevated security context.
+The application starts with standard user privileges and requests administrator elevation after the main window has opened. Administrator privileges are required before repair operations can be executed. DISM and SFC child processes inherit the elevated security context.
 
 Each operation requires confirmation. Output is displayed in the application log.
 
@@ -23,13 +23,19 @@ Each operation requires confirmation. Output is displayed in the application log
 
 ## Administrator privilege handling
 
-Version 1.0.9.0 improves administrator privilege handling:
+Version 1.0.9.2 introduces a revised administrator elevation workflow:
 
-- Verifies that the application is running with an elevated process token.
-- Checks administrator privileges before executing repair operations.
+- Starts the application with standard user privileges.
+- Opens the main application window before requesting administrator elevation.
+- Displays a confirmation prompt asking whether to restart with administrator privileges.
+- Uses the standard Windows User Account Control (UAC) prompt to request elevation.
+- Relaunches the application with administrator privileges when elevation is approved.
+- Closes the original non-elevated process after a successful elevated relaunch.
+- Verifies that the application is running with an elevated process token before executing repair operations.
 - Ensures DISM and SFC child processes inherit the elevated security context.
-- Provides privilege status information in the application log.
 - Prevents repair operations from being started without the required administrative privileges.
+
+If administrator elevation is declined or cancelled, the application closes without starting repair operations.
 
 ## Responsive user interface
 
@@ -80,7 +86,7 @@ This approach allows the application to continue when the component store is ind
 ## Requirements
 
 - Windows 10 or Windows 11 (64-bit).
-- Administrator privileges.
+- Administrator privileges for repair operations.
 - Microsoft Visual Studio runtime components, if required by the build.
 
 ## Build
@@ -104,15 +110,17 @@ The application provides diagnostic information but does not guarantee that ever
 
 ## Development status
 
-Version 1.0.9.0 is a development build. The Release x64 build has previously completed successfully in Visual Studio 2026. The latest RestoreHealth verification changes require a new rebuild and runtime testing before they can be considered fully verified.
+Version 1.0.9.2 is a development build.
 
-Runtime testing across different Windows display configurations, administrator privilege scenarios, and DISM repair outcomes may still be required.
+The Release x64 build has completed successfully in Visual Studio 2026. The revised administrator elevation workflow is being tested for compatibility with Windows security software and different startup conditions.
+
+Further runtime testing across different Windows configurations, administrator privilege scenarios, and DISM repair outcomes may still be required.
 
 ## Application information
 
 - Application: Windows System Repair Manager
-- File version: 1.0.9.0
-- Product version: 1.0.9.0
+- File version: 1.0.9.2
+- Product version: 1.0.9.2
 - Architecture: x64
 - Language: C / Win32 API
 
@@ -130,6 +138,7 @@ Go to [Releases](../../releases/latest) and download the ZIP package under **Ass
 
 1. Download the ZIP package.
 2. Extract all files to a folder.
-3. Run `WindowsSystemRepairManager.exe` as Administrator.
+3. Run `WindowsSystemRepairManager.exe` normally.
+4. When prompted, approve administrator elevation if you want to run repair operations.
 
 No installation is required.
