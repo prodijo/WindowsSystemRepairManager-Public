@@ -3,6 +3,7 @@
 #endif
 #define COBJMACROS
 #include <windows.h>
+#include <sddl.h>
 #include <consoleapi.h>
 #include "../resource.h"
 #include <commctrl.h>
@@ -21,6 +22,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 #define ID_CHECK       1001
 #define ID_SCAN        1002
@@ -3014,7 +3016,10 @@ int WINAPI wWinMain(
     MSG message;
     HWND window;
     HANDLE singleInstanceMutex;
+    DWORD mutexCreateError;
     BOOL isAdmin;
+    PSECURITY_DESCRIPTOR mutexSecurityDescriptor = NULL;
+    SECURITY_ATTRIBUTES mutexSecurityAttributes;
     (void)previous;
     (void)commandLine;
 
@@ -3025,26 +3030,60 @@ int WINAPI wWinMain(
      * accepted, release it before relaunching so the elevated process can
      * acquire the same lock. The elevated process then owns it for its lifetime.
      */
-    SetLastError(ERROR_SUCCESS);
-    singleInstanceMutex = CreateMutexW(NULL, FALSE,
-        L"Local\\WindowsSystemRepairManager_SingleInstance");
-    if (!singleInstanceMutex) {
+     /*
+      * Use an explicit DACL and a medium mandatory integrity label so that
+      * both the normal and elevated instances of this same user's session can
+      * open the mutex. A default high-integrity mutex can otherwise be
+      * inaccessible to a later non-elevated launch.
+      */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:(A;;GA;;;AU)S:(ML;;NW;;;ME)",
+        SDDL_REVISION_1,
+        &mutexSecurityDescriptor,
+        NULL)) {
         MessageBoxW(NULL,
-            L"The application could not create its single-instance lock.",
+            L"The application could not prepare its single-instance security settings.",
             L"Windows System Repair Manager", MB_OK | MB_ICONERROR);
         return 1;
     }
 
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND existingWindow = FindWindowW(L"WSRM_MainWindow", NULL);
-        if (existingWindow && IsWindow(existingWindow)) {
-            if (IsIconic(existingWindow))
-                ShowWindow(existingWindow, SW_RESTORE);
-            else
-                ShowWindow(existingWindow, SW_SHOW);
-            SetForegroundWindow(existingWindow);
-            FlashWindow(existingWindow, TRUE);
-        }
+    ZeroMemory(&mutexSecurityAttributes, sizeof(mutexSecurityAttributes));
+    mutexSecurityAttributes.nLength = sizeof(mutexSecurityAttributes);
+    mutexSecurityAttributes.lpSecurityDescriptor = mutexSecurityDescriptor;
+    mutexSecurityAttributes.bInheritHandle = FALSE;
+
+    SetLastError(ERROR_SUCCESS);
+    singleInstanceMutex = CreateMutexW(&mutexSecurityAttributes, FALSE,
+        L"Local\\WindowsSystemRepairManager_SingleInstance");
+    /* Capture this immediately: LocalFree and later API calls may overwrite it. */
+    mutexCreateError = GetLastError();
+    LocalFree(mutexSecurityDescriptor);
+    mutexSecurityDescriptor = NULL;
+
+    if (!singleInstanceMutex) {
+        DWORD mutexError = mutexCreateError;
+        wchar_t errorMessage[256];
+        StringCchPrintfW(errorMessage, ARRAYSIZE(errorMessage),
+            L"The application could not create or access its single-instance lock. Error: %lu",
+            mutexError);
+        MessageBoxW(NULL, errorMessage,
+            L"Windows System Repair Manager", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    if (mutexCreateError == ERROR_ALREADY_EXISTS) {
+        /*
+         * Keep the single-instance behavior simple and reliable:
+         * do not try to activate or manipulate a window owned by a process
+         * that may be running at a different integrity level. Inform the user
+         * and exit this second process.
+         */
+        MessageBoxW(NULL,
+            L"Windows System Repair Manager is already running.\n\n"
+            L"Only one instance of the application can run at a time.",
+            L"Application already running",
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST | MB_TASKMODAL);
+
         CloseHandle(singleInstanceMutex);
         return 0;
     }
