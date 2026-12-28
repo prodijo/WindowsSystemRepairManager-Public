@@ -120,12 +120,6 @@ static void LogText(const wchar_t* text)
     PostLogText(text, 0);
 }
 
-/* Progress updates remain visible in the main window but are omitted from View Log. */
-static void LogMainProgressText(const wchar_t* text)
-{
-    PostLogText(text, 1);
-}
-
 /* Update the visible operation indicator on the UI thread. */
 static void PostOperationStage(const wchar_t* text)
 {
@@ -1016,10 +1010,8 @@ static void FlushCommandOutputLine(const wchar_t* line, wchar_t* lastProgressVal
             PostMessageW(g_hwnd, WM_APP_PROGRESS, progressValue,
                 g_currentCommandIsDism ? 1 : 0);
         }
-        /* DISM's continuously changing percentage lines are redundant in the log;
-           retain the existing SFC progress logging unchanged. */
-        if (!g_currentCommandIsDism)
-            LogMainProgressText(p);
+        /* Percentage output is used only to update the progress bar.
+           Do not append SFC percentage lines to the operation log. */
         return;
     }
 
@@ -1472,14 +1464,26 @@ static void StripAndProcessTerminalText(const wchar_t* input, size_t count,
     for (i = 0; i < count; ++i) {
         wchar_t ch = input[i];
         if (*escapeState == 1) {
-            *escapeState = (ch == L'[') ? 2 : 0; /* CSI sequences are stripped; other escapes are ignored. */
+            if (ch == L'[') *escapeState = 2;       /* CSI */
+            else if (ch == L']') *escapeState = 3;  /* OSC: title and terminal metadata */
+            else *escapeState = 0;                 /* Ignore other two-byte escapes. */
             continue;
         }
         if (*escapeState == 2) {
             if (ch >= L'@' && ch <= L'~') *escapeState = 0;
             continue;
         }
+        if (*escapeState == 3) {
+            if (ch == 0x07) *escapeState = 0;       /* OSC terminated by BEL */
+            else if (ch == 0x1B) *escapeState = 4;  /* Possible ST terminator */
+            continue;
+        }
+        if (*escapeState == 4) {
+            *escapeState = (ch == L'\\') ? 0 : 3; /* OSC may end with ESC \ */
+            continue;
+        }
         if (ch == 0x1B) { *escapeState = 1; continue; }
+        if (ch == 0x07) continue; /* Never display a stray terminal BEL control character. */
         if (ch == L'\b') { if (*lineLength) --(*lineLength); continue; }
         if (ch == L'\r' || ch == L'\n') {
             line[*lineLength] = L'\0';
