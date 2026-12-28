@@ -31,7 +31,7 @@
 #define ID_SAVE        1007
 #define ID_CANCEL      1008
 #define ID_VIEW        1009
-#define APP_VERSION    L"1.0.9.1"
+#define APP_VERSION    L"1.0.9.2"
 #define ABOUT_VERSION  L"1.0.9.2"
 #define ID_LOG         2001
 #define ID_STATUS      2002
