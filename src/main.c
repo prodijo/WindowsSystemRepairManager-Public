@@ -60,6 +60,9 @@ static HWND g_logViewWindow, g_logViewEdit;
 static wchar_t* g_eventLogBuffer = NULL;
 static size_t g_eventLogLength = 0, g_eventLogCapacity = 0;
 static HANDLE g_worker;
+/* One identifier and monotonically increasing command number per repair workflow. */
+static wchar_t g_sessionId[64] = L"UNINITIALIZED";
+static volatile LONG g_operationSequence = 0;
 static HFONT g_font, g_fontBold, g_fontSmall, g_fontMono;
 static HBRUSH g_bgBrush, g_cardBrush, g_logBrush, g_headerBrush;
 static BOOL g_busy = FALSE;
@@ -834,12 +837,17 @@ static unsigned GetPriorTestCount(const wchar_t* label)
 
 static void BeginLogTest(const wchar_t* label, ULONGLONG* startedAt)
 {
-    wchar_t timestamp[180], heading[320];
+    wchar_t timestamp[180], heading[384];
     unsigned occurrence = GetPriorTestCount(label) + 1;
+    LONG sequence = InterlockedIncrement(&g_operationSequence);
     FormatLocalTimestamp(timestamp, _countof(timestamp));
     if (startedAt) *startedAt = GetTickCount64();
     LogText(L"");
     LogText(L"============================================================");
+    StringCchPrintfW(heading, _countof(heading), L"OPERATION #%ld", sequence);
+    LogText(heading);
+    StringCchPrintfW(heading, _countof(heading), L"SESSION ID: %s", g_sessionId);
+    LogText(heading);
     if (occurrence > 1)
         StringCchPrintfW(heading, _countof(heading), L"TEST: %s  (RUN %u)", label ? label : L"Operation", occurrence);
     else
@@ -1338,8 +1346,24 @@ static BOOL RunCommand(const wchar_t* exe, const wchar_t* args, const wchar_t* l
         FlushCommandOutputLine(outputLine, lastProgressValue, _countof(lastProgressValue));
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    if (!GetExitCodeProcess(pi.hProcess, &exitCode)) exitCode = 1;
+    {
+        DWORD waitResult = WaitForSingleObject(pi.hProcess, INFINITE);
+        if (waitResult != WAIT_OBJECT_0) {
+            DWORD waitError = (waitResult == WAIT_FAILED) ? GetLastError() : ERROR_GEN_FAILURE;
+            StringCchPrintfW(line, 256,
+                L"ERROR: Waiting for the command process failed. Result: %lu; Windows error: %lu",
+                waitResult, waitError);
+            LogText(line);
+            exitCode = 1;
+        }
+        else if (!GetExitCodeProcess(pi.hProcess, &exitCode)) {
+            DWORD exitError = GetLastError();
+            StringCchPrintfW(line, 256,
+                L"ERROR: Could not retrieve the command process exit code. Windows error: %lu", exitError);
+            LogText(line);
+            exitCode = 1;
+        }
+    }
 
     StringCchPrintfW(line, 256, L"Process exit code: %lu", exitCode);
     LogText(line);
@@ -1539,9 +1563,18 @@ static BOOL RunSfcConPty(void)
         goto cleanup;
     }
     si.StartupInfo.cb = sizeof(si);
-    if (!CreatePipe(&inputRead, &inputWrite, NULL, 0) ||
-        !CreatePipe(&outputRead, &outputWrite, NULL, 0)) {
-        LogText(L"ERROR: Could not create the SFC pseudo-console pipes.");
+    if (!CreatePipe(&inputRead, &inputWrite, NULL, 0)) {
+        DWORD pipeError = GetLastError();
+        StringCchPrintfW(line, 256,
+            L"ERROR: Could not create the SFC pseudo-console input pipe. Windows error: %lu", pipeError);
+        LogText(line);
+        goto cleanup;
+    }
+    if (!CreatePipe(&outputRead, &outputWrite, NULL, 0)) {
+        DWORD pipeError = GetLastError();
+        StringCchPrintfW(line, 256,
+            L"ERROR: Could not create the SFC pseudo-console output pipe. Windows error: %lu", pipeError);
+        LogText(line);
         goto cleanup;
     }
     if (!pCreatePseudoConsole || !pClosePseudoConsole) {
@@ -1644,8 +1677,24 @@ static BOOL RunSfcConPty(void)
         outputLine[outputLineLength] = L'\0';
         FlushCommandOutputLine(outputLine, lastProgressValue, _countof(lastProgressValue));
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    if (!GetExitCodeProcess(pi.hProcess, &exitCode)) exitCode = 1;
+    {
+        DWORD waitResult = WaitForSingleObject(pi.hProcess, INFINITE);
+        if (waitResult != WAIT_OBJECT_0) {
+            DWORD waitError = (waitResult == WAIT_FAILED) ? GetLastError() : ERROR_GEN_FAILURE;
+            StringCchPrintfW(line, 256,
+                L"ERROR: Waiting for the SFC process failed. Result: %lu; Windows error: %lu",
+                waitResult, waitError);
+            LogText(line);
+            exitCode = 1;
+        }
+        else if (!GetExitCodeProcess(pi.hProcess, &exitCode)) {
+            DWORD exitError = GetLastError();
+            StringCchPrintfW(line, 256,
+                L"ERROR: Could not retrieve the SFC process exit code. Windows error: %lu", exitError);
+            LogText(line);
+            exitCode = 1;
+        }
+    }
     StringCchPrintfW(line, 256, L"Process exit code: %lu", exitCode); LogText(line);
     success = (exitCode == 0);
     LogText(success ? L"Command completed successfully." :
@@ -1757,8 +1806,10 @@ static BOOL RunOperation(int op)
          */
         if (checkHealthDiagnostic == DIAG_DISM_HEALTHY &&
             scanHealthDiagnostic == DIAG_DISM_HEALTHY) {
-            LogText(L"RESTOREHEALTH SKIPPED: CheckHealth and ScanHealth both confirmed that the component store is healthy.");
-            LogText(L"No component-store repair is needed. Continuing with SFC /scannow.");
+            LogText(L"RESTOREHEALTH NOT REQUIRED");
+            LogText(L"");
+            LogText(L"RestoreHealth was not performed because the");
+            LogText(L"Windows component store was found to be healthy.");
         }
         else {
             LogText(L"RESTOREHEALTH REQUIRED: at least one initial DISM check detected a problem or could not confirm a healthy component store.");
@@ -1783,8 +1834,26 @@ static DWORD WINAPI Worker(void* parameter)
     BOOL ok;
     free(args);
     g_operationDiagnosticCount = 0;
+    InterlockedExchange(&g_operationSequence, 0);
     InterlockedExchange(&g_stopReason, STOP_REASON_NONE);
     ZeroMemory(g_operationDiagnostics, sizeof(g_operationDiagnostics));
+    {
+        GUID sessionGuid;
+        HRESULT guidResult = CoCreateGuid(&sessionGuid);
+        if (SUCCEEDED(guidResult)) {
+            StringCchPrintfW(g_sessionId, _countof(g_sessionId),
+                L"%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                sessionGuid.Data1, sessionGuid.Data2, sessionGuid.Data3,
+                sessionGuid.Data4[0], sessionGuid.Data4[1], sessionGuid.Data4[2],
+                sessionGuid.Data4[3], sessionGuid.Data4[4], sessionGuid.Data4[5],
+                sessionGuid.Data4[6], sessionGuid.Data4[7]);
+        }
+        else {
+            StringCchPrintfW(g_sessionId, _countof(g_sessionId),
+                L"PID-%lu-TICK-%llu", GetCurrentProcessId(), GetTickCount64());
+            LogText(L"WARNING: A GUID could not be generated; a process/tick-based session identifier is being used.");
+        }
+    }
 
     /* Capture external servicing activity once, before this workflow launches
        its own DISM/SFC processes. Do not re-scan between steps: TrustedInstaller
@@ -1792,6 +1861,11 @@ static DWORD WINAPI Worker(void* parameter)
     g_concurrentServicingDetected = IsOtherServicingClientRunning();
     LogText(L"============================================================");
     LogText(L"Windows System Repair Manager - operation started");
+    {
+        wchar_t sessionLine[128];
+        StringCchPrintfW(sessionLine, _countof(sessionLine), L"SESSION ID: %s", g_sessionId);
+        LogText(sessionLine);
+    }
     {
         wchar_t selectedLine[256];
         StringCchPrintfW(selectedLine, 256, L"Selected operation: %s", GetOperationName(operation));
@@ -1854,154 +1928,10 @@ static HWND CreateControl(HWND parent, const wchar_t* className, const wchar_t* 
         0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
 }
 
-#define LOG_SAVE_OTHER       1002
-#define LOG_SAVE_CANCEL      1003
-
-#define ID_SAVE_OTHER_BUTTON 5102
-#define ID_SAVE_CANCEL_BUTTON 5103
-
-typedef struct {
-    int result;
-} LOG_SAVE_DIALOG_STATE;
-
-static LRESULT CALLBACK LogSaveChoiceWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
-{
-    LOG_SAVE_DIALOG_STATE* state = (LOG_SAVE_DIALOG_STATE*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-
-    switch (message) {
-    case WM_NCCREATE:
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA,
-            (LONG_PTR)((CREATESTRUCTW*)lParam)->lpCreateParams);
-        return TRUE;
-
-    case WM_CREATE:
-    {
-        HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        HWND control;
-
-        /* Use a compact, conventional layout with standard Windows controls.
-           Keep the explanatory text left-aligned and group the buttons at the
-           lower-right, with widths close to normal Windows dialog buttons. */
-        control = CreateWindowExW(0, L"STATIC",
-            L"Choose a folder for the operation log:",
-            WS_CHILD | WS_VISIBLE | SS_LEFT,
-            16, 16, 312, 20, hwnd, NULL, GetModuleHandleW(NULL), NULL);
-        if (control) SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
-
-        control = CreateWindowExW(0, L"BUTTON", L"Choose location...",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            142, 54, 112, 26, hwnd, (HMENU)(INT_PTR)ID_SAVE_OTHER_BUTTON,
-            GetModuleHandleW(NULL), NULL);
-        if (control) SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
-
-        control = CreateWindowExW(0, L"BUTTON", L"Cancel",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            262, 54, 76, 26, hwnd, (HMENU)(INT_PTR)ID_SAVE_CANCEL_BUTTON,
-            GetModuleHandleW(NULL), NULL);
-        if (control) SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
-        return 0;
-    }
-
-    case WM_COMMAND:
-        if (state) {
-            switch (LOWORD(wParam)) {
-            case ID_SAVE_OTHER_BUTTON:
-                state->result = LOG_SAVE_OTHER;
-                DestroyWindow(hwnd);
-                return 0;
-            case ID_SAVE_CANCEL_BUTTON:
-                state->result = LOG_SAVE_CANCEL;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-        }
-        break;
-
-    case WM_CLOSE:
-        if (state) state->result = LOG_SAVE_CANCEL;
-        DestroyWindow(hwnd);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, message, wParam, lParam);
-}
-
-/* A compact native Win32 choice window; no TaskDialog or additional UI library. */
-static int ChooseLogSaveLocation(HWND owner)
-{
-    static const wchar_t className[] = L"WSRM_LogSaveChoiceWindow";
-    static BOOL classRegistered = FALSE;
-    WNDCLASSEXW wc;
-    LOG_SAVE_DIALOG_STATE state;
-    HWND dialog;
-    RECT ownerRect;
-    int x, y;
-    MSG msg;
-    BOOL ownerWasEnabled = FALSE;
-
-    state.result = LOG_SAVE_CANCEL;
-
-    if (!classRegistered) {
-        ZeroMemory(&wc, sizeof(wc));
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = LogSaveChoiceWndProc;
-        wc.hInstance = GetModuleHandleW(NULL);
-        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = className;
-        if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-            return LOG_SAVE_CANCEL;
-        classRegistered = TRUE;
-    }
-
-    x = CW_USEDEFAULT;
-    y = CW_USEDEFAULT;
-    if (owner && GetWindowRect(owner, &ownerRect)) {
-        x = ownerRect.left + ((ownerRect.right - ownerRect.left) - 360) / 2;
-        y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - 132) / 2;
-    }
-
-    dialog = CreateWindowExW(WS_EX_DLGMODALFRAME,
-        className, L"Windows System Repair Manager - Save Log",
-        WS_CAPTION | WS_SYSMENU | WS_POPUP,
-        x, y, 360, 132, owner, NULL, GetModuleHandleW(NULL), &state);
-    if (!dialog) return LOG_SAVE_CANCEL;
-
-    if (owner && IsWindowEnabled(owner)) {
-        EnableWindow(owner, FALSE);
-        ownerWasEnabled = TRUE;
-    }
-    ShowWindow(dialog, SW_SHOW);
-    UpdateWindow(dialog);
-    SetForegroundWindow(dialog);
-    SetFocus(GetDlgItem(dialog, ID_SAVE_OTHER_BUTTON));
-
-    while (IsWindow(dialog)) {
-        BOOL gotMessage = GetMessageW(&msg, NULL, 0, 0);
-        if (gotMessage <= 0) {
-            if (gotMessage == 0) PostQuitMessage((int)msg.wParam);
-            state.result = LOG_SAVE_CANCEL;
-            if (IsWindow(dialog)) DestroyWindow(dialog);
-            break;
-        }
-        if (!IsDialogMessageW(dialog, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    if (ownerWasEnabled && IsWindow(owner)) {
-        EnableWindow(owner, TRUE);
-        SetForegroundWindow(owner);
-    }
-    return state.result;
-}
-
-/* Use the native Windows save dialog and explicitly select the requested start folder. */
-static BOOL ShowLogSaveDialog(HWND owner, wchar_t* outputPath, size_t outputCount,
-    const wchar_t* requestedInitialFolder)
+/* Use the native Windows save dialog and let Windows choose its initial folder. */
+static BOOL ShowLogSaveDialog(HWND owner, wchar_t* outputPath, size_t outputCount)
 {
     IFileSaveDialog* dialog = NULL;
-    IShellItem* folderItem = NULL;
     IShellItem* resultItem = NULL;
     PWSTR selectedPath = NULL;
     HRESULT hr = E_FAIL;
@@ -2010,9 +1940,7 @@ static BOOL ShowLogSaveDialog(HWND owner, wchar_t* outputPath, size_t outputCoun
     BOOL success = FALSE;
     BOOL uninitializeCom = FALSE;
 
-    if (!outputPath || outputCount == 0 || !requestedInitialFolder ||
-        !requestedInitialFolder[0])
-        return FALSE;
+    if (!outputPath || outputCount == 0) return FALSE;
     outputPath[0] = L'\0';
 
     initResult = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -2035,17 +1963,9 @@ static BOOL ShowLogSaveDialog(HWND owner, wchar_t* outputPath, size_t outputCoun
     if (FAILED(hr)) goto cleanup;
     hr = IFileSaveDialog_SetTitle(dialog, L"Choose where to save the operation log");
     if (FAILED(hr)) goto cleanup;
-    hr = IFileSaveDialog_SetFileName(dialog, L"WindowsSystemRepairManager-log.txt");
+    hr = IFileSaveDialog_SetFileName(dialog, L"SystemRepair-log.txt");
     if (FAILED(hr)) goto cleanup;
     hr = IFileSaveDialog_SetDefaultExtension(dialog, L"txt");
-    if (FAILED(hr)) goto cleanup;
-
-    hr = SHCreateItemFromParsingName(requestedInitialFolder, NULL,
-        &IID_IShellItem, (void**)&folderItem);
-    if (FAILED(hr) || !folderItem) goto cleanup;
-
-    /* SetFolder overrides the last-used folder and starts each dialog in C:\\Users. */
-    hr = IFileSaveDialog_SetFolder(dialog, folderItem);
     if (FAILED(hr)) goto cleanup;
 
     hr = IFileSaveDialog_Show(dialog, owner);
@@ -2076,7 +1996,6 @@ cleanup:
     }
     if (selectedPath) CoTaskMemFree(selectedPath);
     if (resultItem) IShellItem_Release(resultItem);
-    if (folderItem) IShellItem_Release(folderItem);
     if (dialog) IFileSaveDialog_Release(dialog);
     if (uninitializeCom) CoUninitialize();
     return success;
@@ -2176,8 +2095,6 @@ cleanup:
 static void SaveLog(void)
 {
     wchar_t path[MAX_PATH] = L"";
-    wchar_t usersFolder[] = L"C:\\Users";
-    int saveChoice;
     wchar_t* buffer = NULL;
     HANDLE file = INVALID_HANDLE_VALUE;
     SIZE_T dataBytes = 0;
@@ -2188,10 +2105,8 @@ static void SaveLog(void)
     BOOL closeSucceeded = TRUE;
     const WORD bom = 0xFEFF;
 
-    /* Always let the user select the destination; never use the elevated account's profile implicitly. */
-    saveChoice = ChooseLogSaveLocation(g_hwnd);
-    if (saveChoice != LOG_SAVE_OTHER) return;
-    if (!ShowLogSaveDialog(g_hwnd, path, ARRAYSIZE(path), usersFolder)) return;
+    /* Open the native save dialog directly; Windows chooses its initial folder. */
+    if (!ShowLogSaveDialog(g_hwnd, path, ARRAYSIZE(path))) return;
 
     /* OFN_OVERWRITEPROMPT in the native save dialog already confirms replacement. */
 
