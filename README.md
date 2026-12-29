@@ -13,7 +13,7 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 - DISM `/Online /Cleanup-Image /ScanHealth`
 - DISM `/Online /Cleanup-Image /RestoreHealth`
 - SFC `/scannow`
-- Full sequence: CheckHealth, ScanHealth, RestoreHealth, and then SFC. An additional ScanHealth verification is performed when the RestoreHealth result is inconclusive.
+- Full sequence: CheckHealth and ScanHealth, followed by RestoreHealth only when both checks do not explicitly confirm a healthy component store. SFC `/scannow` runs as the final step.
 
 The application starts with standard user privileges and requests administrator elevation after the main window has opened. Administrator privileges are required before repair operations can be executed. DISM and SFC child processes inherit the elevated security context.
 
@@ -65,8 +65,11 @@ Version 1.0.9.0 includes improvements to DISM verification and diagnostic report
 
 ### RestoreHealth verification
 
-The Full Repair sequence includes additional verification when the RestoreHealth result is inconclusive:
+The Full Repair sequence uses the following logic:
 
+- CheckHealth and ScanHealth are performed first.
+- RestoreHealth is skipped only when both checks explicitly confirm that the component store is healthy.
+- If either check reports corruption or does not explicitly confirm a healthy component store, RestoreHealth is performed.
 - If RestoreHealth succeeds and its result is verified, the sequence continues to SFC.
 - If RestoreHealth is inconclusive without a definitive technical failure, the application automatically runs an additional ScanHealth operation.
 - If the follow-up ScanHealth confirms that no component store corruption is detected, the sequence continues to SFC.
@@ -74,7 +77,7 @@ The Full Repair sequence includes additional verification when the RestoreHealth
 - If the follow-up ScanHealth detects corruption or cannot confirm a healthy component store, the repair sequence stops and recommends administrator assistance.
 - Explicit technical failures, including missing repair source errors and recorded HRESULT errors, are not overridden by a successful follow-up ScanHealth result.
 
-This approach allows the application to continue when the component store is independently confirmed healthy, without incorrectly reporting that RestoreHealth itself was successful.
+This approach avoids unnecessary RestoreHealth operations when the component store is already confirmed healthy and provides an additional verification step when the RestoreHealth result is inconclusive.
 
 ## Operation control
 
