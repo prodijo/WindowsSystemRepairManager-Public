@@ -2108,11 +2108,6 @@ static void SaveLog(void)
     BOOL closeSucceeded = TRUE;
     const WORD bom = 0xFEFF;
 
-    /* Open the native save dialog directly; Windows chooses its initial folder. */
-    if (!ShowLogSaveDialog(g_hwnd, path, ARRAYSIZE(path))) return;
-
-    /* FOS_OVERWRITEPROMPT in IFileSaveDialog already confirms replacement. */
-
     /* Snapshot the event log before writing so the file contains one consistent buffer. */
     if (g_eventLogLength > (((SIZE_T)-1) / sizeof(wchar_t)) - 1) {
         MessageBoxW(g_hwnd, L"The log is too large to save.", L"Save log", MB_ICONERROR | MB_OK);
@@ -2134,10 +2129,31 @@ static void SaveLog(void)
     if (dataBytes > 0)
         memcpy(buffer, g_eventLogBuffer, dataBytes);
 
+choose_save_location:
+    /* Open the native save dialog directly; Windows chooses its initial folder. */
+    if (!ShowLogSaveDialog(g_hwnd, path, ARRAYSIZE(path))) {
+        HeapFree(GetProcessHeap(), 0, buffer);
+        return;
+    }
+
+    /* FOS_OVERWRITEPROMPT in IFileSaveDialog already confirms replacement. */
     file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) {
         errorCode = GetLastError();
+        if (errorCode == ERROR_ACCESS_DENIED) {
+            int answer = MessageBoxW(g_hwnd,
+                L"Windows denied access to the selected folder, so the log could not be created.\n\n"
+                L"Choose another folder, such as Documents or Downloads?",
+                L"Folder access denied",
+                MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON1);
+            if (answer == IDOK) {
+                errorCode = ERROR_SUCCESS;
+                goto choose_save_location;
+            }
+            HeapFree(GetProcessHeap(), 0, buffer);
+            return;
+        }
         goto save_cleanup;
     }
 
