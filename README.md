@@ -23,7 +23,7 @@ Each operation requires confirmation. Output is displayed in the application log
 
 ## Administrator privilege handling
 
-Version 1.0.9.2 introduces a revised administrator elevation workflow:
+Version 1.0.9.2 includes an administrator elevation workflow:
 
 - Starts the application with standard user privileges.
 - Opens the main application window before requesting administrator elevation.
@@ -39,7 +39,7 @@ If administrator elevation is declined or cancelled, the application closes with
 
 ## Responsive user interface
 
-Version 1.0.9.0 introduces improvements to window sizing and display compatibility:
+Version 1.0.9.0 introduced improvements to window sizing and display compatibility:
 
 - Adjusts the initial window size to the available monitor work area.
 - Uses display-aware minimum window dimensions.
@@ -53,7 +53,7 @@ The interface is designed to accommodate common Windows display resolutions whil
 
 ## Diagnostics and error reporting
 
-Version 1.0.9.0 includes improvements to DISM verification and diagnostic reporting:
+Versions 1.0.9.0–1.0.9.2 include improvements to DISM verification, SFC diagnostics and error reporting:
 
 - DISM output is requested in English to make error detection more consistent.
 - DISM error reporting extracts HRESULT error codes from operation output and log information.
@@ -62,6 +62,8 @@ Version 1.0.9.0 includes improvements to DISM verification and diagnostic report
 - SFC transaction analysis checks whether a repair operation completed successfully.
 - Concurrent Windows servicing processes are checked before the repair sequence.
 - Diagnostic results use conservative classifications when the available log information is insufficient to identify a specific problem.
+- RestoreHealth verification and recovery handling have been improved.
+- Additional diagnostic information helps interpret repair results.
 
 ### RestoreHealth verification
 
@@ -78,6 +80,16 @@ The Full Repair sequence uses the following logic:
 - Explicit technical failures, including missing repair source errors and recorded HRESULT errors, are not overridden by a successful follow-up ScanHealth result.
 
 This approach avoids unnecessary RestoreHealth operations when the component store is already confirmed healthy and provides an additional verification step when the RestoreHealth result is inconclusive.
+
+## Log saving and error handling
+
+Version 1.0.9.2 improves log saving and error handling:
+
+- Saves diagnostic output as a UTF-16 text file.
+- Handles access-denied errors when creating a log file.
+- Allows the user to retry saving the log to another location.
+- Preserves the log data when a save attempt fails.
+- Keeps the existing log content available for another save attempt.
 
 ## Operation control
 
@@ -113,9 +125,9 @@ The application provides diagnostic information but does not guarantee that ever
 
 ## Development status
 
-Version 1.0.9.2 is a development build.
+Version 1.0.9.2 is a development and testing release.
 
-The Release x64 build has completed successfully in Visual Studio 2026. The revised administrator elevation workflow is being tested for compatibility with Windows security software and different startup conditions.
+The Release x64 build has completed successfully in Visual Studio 2026. The administrator elevation workflow, diagnostic handling and log saving improvements are being tested across different Windows configurations.
 
 Further runtime testing across different Windows configurations, administrator privilege scenarios, and DISM repair outcomes may still be required.
 
