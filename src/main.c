@@ -1931,7 +1931,65 @@ static HWND CreateControl(HWND parent, const wchar_t* className, const wchar_t* 
         0, 0, 10, 10, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
 }
 
-/* Use the native Windows save dialog and let Windows choose its initial folder. */
+/* Cache the interactive desktop user's Documents path after a successful
+   lookup. Reuse it if a later lookup of the Explorer token fails. */
+static wchar_t g_interactiveDocumentsPath[MAX_PATH] = L"";
+
+/* Resolve Documents using the interactive desktop user's Explorer token.
+   This avoids resolving the elevated process account's profile when the
+   application was started with alternate administrator credentials. */
+static IShellItem* GetInteractiveUserDocumentsFolder(void)
+{
+    HWND shellWindow = NULL;
+    DWORD shellProcessId = 0;
+    HANDLE shellProcess = NULL;
+    HANDLE shellToken = NULL;
+    PWSTR documentsPath = NULL;
+    IShellItem* documentsFolder = NULL;
+    HRESULT hr = E_FAIL;
+    const wchar_t* pathToUse = NULL;
+
+    shellWindow = GetShellWindow();
+    if (shellWindow) {
+        GetWindowThreadProcessId(shellWindow, &shellProcessId);
+        if (shellProcessId != 0) {
+            shellProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellProcessId);
+            if (shellProcess && OpenProcessToken(shellProcess, TOKEN_QUERY, &shellToken)) {
+                hr = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT,
+                    shellToken, &documentsPath);
+                if (SUCCEEDED(hr) && documentsPath && documentsPath[0] &&
+                    SUCCEEDED(StringCchCopyW(g_interactiveDocumentsPath,
+                        ARRAYSIZE(g_interactiveDocumentsPath), documentsPath))) {
+                    pathToUse = g_interactiveDocumentsPath;
+                }
+            }
+        }
+    }
+
+    /* If the Explorer token cannot be queried now, reuse the path cached
+       during the first successful lookup. */
+    if (!pathToUse && g_interactiveDocumentsPath[0])
+        pathToUse = g_interactiveDocumentsPath;
+
+    if (pathToUse) {
+        hr = SHCreateItemFromParsingName(pathToUse, NULL, &IID_IShellItem,
+            (void**)&documentsFolder);
+        if (FAILED(hr)) {
+            if (documentsFolder) {
+                IShellItem_Release(documentsFolder);
+                documentsFolder = NULL;
+            }
+        }
+    }
+
+    if (documentsPath) CoTaskMemFree(documentsPath);
+    if (shellToken) CloseHandle(shellToken);
+    if (shellProcess) CloseHandle(shellProcess);
+    return documentsFolder;
+}
+
+/* Open the native Windows save dialog and request the interactive desktop
+   user's Documents folder as its initial location. */
 static BOOL ShowLogSaveDialog(HWND owner, wchar_t* outputPath, size_t outputCount)
 {
     IFileSaveDialog* dialog = NULL;
@@ -1970,6 +2028,28 @@ static BOOL ShowLogSaveDialog(HWND owner, wchar_t* outputPath, size_t outputCoun
     if (FAILED(hr)) goto cleanup;
     hr = IFileSaveDialog_SetDefaultExtension(dialog, L"txt");
     if (FAILED(hr)) goto cleanup;
+
+    /* Request the interactive user's Documents folder for every dialog instance.
+       SetFolder is applied after SetDefaultFolder so it is the explicit current
+       folder requested immediately before the dialog is shown. Windows may still
+       apply its own remembered-location behavior. */
+    {
+        IShellItem* documentsFolder = GetInteractiveUserDocumentsFolder();
+        if (!documentsFolder) {
+            MessageBoxW(owner,
+                L"The signed-in user's Documents folder could not be determined. The log save dialog was not opened.",
+                L"Save log", MB_ICONERROR | MB_OK);
+            goto cleanup;
+        }
+
+        /* Set the preferred default folder, then the explicit current folder.
+           This is the location requested from the Windows save-dialog API. */
+        hr = IFileSaveDialog_SetDefaultFolder(dialog, documentsFolder);
+        if (SUCCEEDED(hr))
+            hr = IFileSaveDialog_SetFolder(dialog, documentsFolder);
+        IShellItem_Release(documentsFolder);
+        if (FAILED(hr)) goto cleanup;
+    }
 
     hr = IFileSaveDialog_Show(dialog, owner);
     if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) goto cleanup;
@@ -2130,13 +2210,13 @@ static void SaveLog(void)
         memcpy(buffer, g_eventLogBuffer, dataBytes);
 
 choose_save_location:
-    /* Open the native save dialog directly; Windows chooses its initial folder. */
+    /* Request the interactive desktop user's Documents folder as the initial location. */
     if (!ShowLogSaveDialog(g_hwnd, path, ARRAYSIZE(path))) {
         HeapFree(GetProcessHeap(), 0, buffer);
         return;
     }
 
-    /* FOS_OVERWRITEPROMPT in IFileSaveDialog already confirms replacement. */
+    /* The save dialog's FOS_OVERWRITEPROMPT option handles overwrite confirmation. */
     file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) {
