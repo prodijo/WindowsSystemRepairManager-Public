@@ -2772,11 +2772,13 @@ static void LayoutControls(HWND hwnd)
      * - Keep all command buttons and the footer inside the client area.
      */
     if (height < 600) {
-        /* Emergency compact mode for exceptionally short work areas. */
+        /* Compact mode for high-DPI laptop work areas (for example 1080p at
+           175% scaling). Keep enough vertical room in each operation card
+           for its description to wrap onto two lines instead of clipping it. */
         bodyY = 116;
-        buttonH = 54;
-        buttonGap = 4;
-        hintH = 56;
+        buttonH = 64;
+        buttonGap = 3;
+        hintH = 44;
     }
     else if (height < 680) {
         /* Compact mode for 720p-class displays after reserving the taskbar. */
