@@ -4,7 +4,7 @@ A native C / Win32 desktop utility for running selected Windows DISM and System 
 
 ![Windows System Repair Manager](images/windows-system-repair-manager3.png)
 
-**Version:** 1.0.9.2  
+**Version:** 1.0.9.3  
 **Platform:** Windows 10 / Windows 11 (x64)
 
 ## Included operations
@@ -23,7 +23,7 @@ Each operation requires confirmation. Output is displayed in the application log
 
 ## Administrator privilege handling
 
-Version 1.0.9.2 includes an administrator elevation workflow:
+Version 1.0.9.3 includes an administrator elevation workflow:
 
 - Starts the application with standard user privileges.
 - Opens the main application window before requesting administrator elevation.
@@ -53,17 +53,22 @@ The interface is designed to accommodate common Windows display resolutions whil
 
 ## Diagnostics and error reporting
 
-Versions 1.0.9.0–1.0.9.2 include improvements to DISM verification, SFC diagnostics and error reporting:
+Versions 1.0.9.0–1.0.9.3 include improvements to DISM verification, SFC diagnostics and error reporting:
 
 - DISM output is requested in English to make error detection more consistent.
 - DISM error reporting extracts HRESULT error codes from operation output and log information.
 - DISM log identity and rotation checks help prevent incorrect error attribution.
 - SFC diagnostics inspect relevant entries in `CBS.log`, including `[SR]` records.
-- SFC transaction analysis checks whether a repair operation completed successfully.
+- SFC transaction analysis checks whether repair operations completed successfully.
+- SFC diagnostics handle multiple verification transactions and zero-component bookkeeping transactions.
+- UTF-8 output decoding preserves incomplete byte sequences across read boundaries.
+- SFC fallback output handling preserves incomplete UTF-16LE byte sequences across read boundaries.
 - Concurrent Windows servicing processes are checked before the repair sequence.
 - Diagnostic results use conservative classifications when the available log information is insufficient to identify a specific problem.
 - RestoreHealth verification and recovery handling have been improved.
+- Operation completion notification includes a fallback mechanism to prevent the interface from remaining in a running state if the normal completion message cannot be delivered.
 - Additional diagnostic information helps interpret repair results.
+- Windows system paths are resolved dynamically using Windows API functions rather than relying on a fixed `C:\Windows` location.
 
 ### RestoreHealth verification
 
@@ -83,13 +88,14 @@ This approach avoids unnecessary RestoreHealth operations when the component sto
 
 ## Log saving and error handling
 
-Version 1.0.9.2 improves log saving and error handling:
+Version 1.0.9.3 includes improvements to log saving and error handling:
 
 - Saves diagnostic output as a UTF-16 text file.
 - Handles access-denied errors when creating a log file.
 - Allows the user to retry saving the log to another location.
 - Preserves the log data when a save attempt fails.
 - Keeps the existing log content available for another save attempt.
+- Resolves the interactive user's Documents folder when selecting the default log save location, including when the application is running with elevated privileges.
 
 ## Operation control
 
@@ -97,6 +103,7 @@ Version 1.0.9.2 improves log saving and error handling:
 - The application provides controlled stop and close behavior.
 - The interface remains responsive during operations.
 - Operation output and diagnostic information are written to the application log.
+- Operation completion is handled on the UI thread, with a fallback mechanism for completion notification.
 
 ## Requirements
 
@@ -125,17 +132,27 @@ The application provides diagnostic information but does not guarantee that ever
 
 ## Development status
 
-Version 1.0.9.2 is a development and testing release.
+Version 1.0.9.3 is a development and testing release.
 
-The Release x64 build has completed successfully in Visual Studio 2026. The administrator elevation workflow, diagnostic handling and log saving improvements are being tested across different Windows configurations.
+The source code includes improvements to memory and resource handling, diagnostic processing, output decoding, operation completion handling and Windows system path resolution.
+
+Runtime testing should include:
+
+- Normal SFC and DISM operations.
+- Full Repair sequence when RestoreHealth is not required.
+- Full Repair sequence when RestoreHealth is required.
+- SFC output handling and diagnostic classification.
+- Log saving and administrator elevation scenarios.
+- Windows installations where the operating system is not installed on drive C:.
+- Verification that the application remains stable during and after repair operations.
 
 Further runtime testing across different Windows configurations, administrator privilege scenarios, and DISM repair outcomes may still be required.
 
 ## Application information
 
 - Application: Windows System Repair Manager
-- File version: 1.0.9.2
-- Product version: 1.0.9.2
+- File version: 1.0.9.3
+- Product version: 1.0.9.3
 - Architecture: x64
 - Language: C / Win32 API
 
