@@ -62,6 +62,7 @@ static HWND g_operationStatus, g_operationCommand;
 static HWND g_logViewWindow, g_logViewEdit;
 static wchar_t* g_eventLogBuffer = NULL;
 static size_t g_eventLogLength = 0, g_eventLogCapacity = 0;
+static BOOL g_eventLogIncomplete = FALSE;
 static HANDLE g_worker;
 /* The UI timer reads this result if the worker cannot post WM_OPERATION_DONE. */
 static volatile LONG g_workerResult = 0;
@@ -1198,19 +1199,29 @@ static void AppendEventLogBuffer(const wchar_t* text)
     wchar_t* resized;
     if (!text) return;
     addLength = wcslen(text) + 2; /* text plus CR/LF */
+    if (addLength > ((size_t)-1) - g_eventLogLength - 1) {
+        g_eventLogIncomplete = TRUE;
+        return;
+    }
     required = g_eventLogLength + addLength + 1;
     if (required > g_eventLogCapacity) {
         newCapacity = g_eventLogCapacity ? g_eventLogCapacity : 4096;
         while (newCapacity < required && newCapacity < (((size_t)-1) / sizeof(wchar_t)) / 2)
             newCapacity *= 2;
-        if (newCapacity < required) return;
+        if (newCapacity < required) {
+            g_eventLogIncomplete = TRUE;
+            return;
+        }
         if (g_eventLogBuffer)
             resized = (wchar_t*)HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                 g_eventLogBuffer, newCapacity * sizeof(wchar_t));
         else
             resized = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                 newCapacity * sizeof(wchar_t));
-        if (!resized) return;
+        if (!resized) {
+            g_eventLogIncomplete = TRUE;
+            return;
+        }
         g_eventLogBuffer = resized;
         g_eventLogCapacity = newCapacity;
     }
@@ -1224,6 +1235,7 @@ static void AppendEventLogBuffer(const wchar_t* text)
 static void ClearEventLogBuffer(void)
 {
     g_eventLogLength = 0;
+    g_eventLogIncomplete = FALSE;
     if (g_eventLogBuffer) g_eventLogBuffer[0] = L'\0';
 }
 
@@ -2633,6 +2645,12 @@ static void SaveLog(void)
     const WORD bom = 0xFEFF;
 
     /* Snapshot the event log before writing so the file contains one consistent buffer. */
+    if (g_eventLogIncomplete) {
+        MessageBoxW(g_hwnd,
+            L"The application could not retain every log entry in memory. The visible log may contain more information than the saved file. Clear the log only after preserving any information you need, then retry if appropriate.",
+            L"Log may be incomplete", MB_ICONWARNING | MB_OK);
+        return;
+    }
     if (g_eventLogLength > (((SIZE_T)-1) / sizeof(wchar_t)) - 1) {
         MessageBoxW(g_hwnd, L"The log is too large to save.", L"Save log", MB_ICONERROR | MB_OK);
         return;
@@ -2781,11 +2799,12 @@ static void LayoutControls(HWND hwnd)
         hintH = 44;
     }
     else if (height < 680) {
-        /* Compact mode for 720p-class displays after reserving the taskbar. */
-        bodyY = 120;
-        buttonH = 64;
-        buttonGap = 5;
-        hintH = 60;
+        /* Compact high-DPI laptop layout. Keep enough card height for the
+           operation descriptions to display two complete lines. */
+        bodyY = 106;
+        buttonH = 70;
+        buttonGap = 2;
+        hintH = 54;
     }
     else if (height < 780) {
         /* Standard layout: allow descriptions to use two readable lines. */
@@ -2825,7 +2844,7 @@ static void LayoutControls(HWND hwnd)
         rowGap = 5;
     }
 
-    buttonY = bodyY + ((height < 600) ? 72 : 76);
+    buttonY = bodyY + ((height < 680) ? 64 : 76);
     hintY = buttonY + 5 * (buttonH + buttonGap) + 2;
     logTop = bodyY + 40;
     actionY = height - 72;
@@ -2909,14 +2928,21 @@ static LRESULT CALLBACK LogViewProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
             620, 484, 92, 32, hwnd, (HMENU)(INT_PTR)2, GetModuleHandleW(NULL), NULL);
         return 0;
     case WM_SIZE:
+    {
+        int clientW = (int)LOWORD(lParam);
+        int clientH = (int)HIWORD(lParam);
+        int editW = clientW - 24;
+        int editH = clientH - 60;
+        HWND closeButton = GetDlgItem(hwnd, 2);
+        if (editW < 80) editW = 80;
+        if (editH < 80) editH = 80;
         if (g_logViewEdit)
-            MoveWindow(g_logViewEdit, 12, 12, LOWORD(lParam) - 24, HIWORD(lParam) - 60, TRUE);
-        {
-            HWND closeButton = GetDlgItem(hwnd, 2);
-            if (closeButton)
-                MoveWindow(closeButton, LOWORD(lParam) - 104, HIWORD(lParam) - 40, 92, 30, TRUE);
-        }
-        return 0;
+            MoveWindow(g_logViewEdit, 12, 12, editW, editH, TRUE);
+        if (closeButton)
+            MoveWindow(closeButton, (clientW > 104) ? clientW - 104 : 12,
+                (clientH > 40) ? clientH - 40 : 12, 92, 30, TRUE);
+    }
+    return 0;
     case WM_COMMAND:
         if (LOWORD(wParam) == 2) DestroyWindow(hwnd);
         return 0;
@@ -2966,7 +2992,16 @@ static void ShowLogView(void)
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &workRect, 0);
         }
 
-        /* Keep the log viewer centered over the main window and on-screen. */
+        /* Fit the log viewer to the actual monitor work area. The previous
+           fixed 820x600 size could extend off-screen on scaled laptop displays. */
+        {
+            int workW = workRect.right - workRect.left;
+            int workH = workRect.bottom - workRect.top;
+            if (windowW > workW - 24) windowW = workW - 24;
+            if (windowH > workH - 24) windowH = workH - 24;
+            if (windowW < 360) windowW = (workW > 24) ? workW - 24 : workW;
+            if (windowH < 260) windowH = (workH > 24) ? workH - 24 : workH;
+        }
         x = ownerRect.left + ((ownerRect.right - ownerRect.left) - windowW) / 2;
         y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - windowH) / 2;
         if (x < workRect.left) x = workRect.left;
@@ -3181,8 +3216,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         g_fontMono = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 
-        g_title = CreateControl(hwnd, L"STATIC", L"Windows System Repair Manager", SS_LEFT, 0);
-        g_subtitle = CreateControl(hwnd, L"STATIC", L"DISM and System File Checker  |  Guided Windows maintenance", SS_LEFT, 0);
+        /* Header text is painted by the parent window. Avoid child STATIC
+           windows here: their independent background erasure caused seams
+           and repeated dark tabs at the bottom of the header on high-DPI systems. */
+        g_title = NULL;
+        g_subtitle = NULL;
         g_leftHeading = CreateControl(hwnd, L"STATIC", L"REPAIR OPERATIONS", SS_LEFT, 0);
         g_rightHeading = CreateControl(hwnd, L"STATIC", L"OPERATION LOG", SS_LEFT, 0);
         g_operationStatus = CreateControl(hwnd, L"STATIC", L"READY", SS_LEFT | SS_CENTERIMAGE, 0);
@@ -3196,7 +3234,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             SS_LEFT | SS_NOPREFIX, 0);
 
         g_log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY |
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY |
             WS_VSCROLL | WS_HSCROLL | ES_NOHIDESEL,
             0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)ID_LOG, GetModuleHandleW(NULL), NULL);
         if (g_log) {
@@ -3214,8 +3252,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             L"Administrative privileges are required. Review each operation before running it.",
             SS_LEFT, 0);
 
-        SendMessageW(g_title, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        SendMessageW(g_subtitle, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_leftHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_rightHeading, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
         SendMessageW(g_operationStatus, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
@@ -3256,17 +3292,41 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         return 0;
 
     case WM_ERASEBKGND: {
-        RECT rc;
+        RECT rc, headerRc;
         HDC dc = (HDC)wParam;
         GetClientRect(hwnd, &rc);
         FillRect(dc, &rc, g_bgBrush ? g_bgBrush : (HBRUSH)(COLOR_WINDOW + 1));
-        rc.bottom = 112;
-        {
-            HBRUSH header = CreateSolidBrush(COLOR_HEADER);
-            FillRect(dc, &rc, header);
-            DeleteObject(header);
-        }
+
+        /* Paint the header as one parent-owned surface. No child controls
+           overlap this band, so their background erasure cannot create tabs. */
+        headerRc = rc;
+        headerRc.bottom = (headerRc.bottom < 100) ? headerRc.bottom : 100;
+        if (headerRc.bottom > headerRc.top)
+            FillRect(dc, &headerRc,
+                g_headerBrush ? g_headerBrush : (HBRUSH)(COLOR_WINDOW + 1));
         return 1;
+    }
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        RECT textRc, clientRc;
+        HDC dc = BeginPaint(hwnd, &ps);
+        GetClientRect(hwnd, &clientRc);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+
+        textRc.left = (clientRc.right >= 1200) ? 28 : (clientRc.right >= 960 ? 20 : 14);
+        textRc.top = 19; textRc.right = clientRc.right - textRc.left; textRc.bottom = 53;
+        SelectObject(dc, g_fontBold);
+        DrawTextW(dc, L"Windows System Repair Manager", -1, &textRc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+        textRc.left += 1; textRc.top = 61; textRc.bottom = 88;
+        SelectObject(dc, g_font);
+        DrawTextW(dc, L"DISM and System File Checker  |  Guided Windows maintenance", -1, &textRc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        EndPaint(hwnd, &ps);
+        return 0;
     }
 
     case WM_DRAWITEM: {
@@ -3289,15 +3349,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wParam;
         HWND control = (HWND)lParam;
-        if (control == g_title || control == g_subtitle) {
-            /* Paint the header controls with an explicit opaque header background.
-               A NULL_BRUSH with transparent STATIC controls can leave white
-               rectangles after the window is minimized and restored. */
-            SetBkMode(dc, OPAQUE);
-            SetBkColor(dc, COLOR_HEADER);
-            SetTextColor(dc, RGB(255, 255, 255));
-            return (LRESULT)(g_headerBrush ? g_headerBrush : GetStockObject(BLACK_BRUSH));
-        }
         SetBkMode(dc, TRANSPARENT);
         if (control == g_operationStatus) {
             wchar_t stageText[96] = L"";
